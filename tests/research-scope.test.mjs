@@ -23,7 +23,7 @@ async function manifestAt(directory) {
   throw new Error('Isolated test plugin did not publish its socket manifest')
 }
 
-async function harness(run) {
+async function harness(run, prepareWorkspace = async () => {}) {
   const root = await mkdtemp(join(tmpdir(), 'research-scope-'))
   const researchPath = join(root, 'research')
   const oldPath = join(root, 'original')
@@ -144,7 +144,7 @@ async function harness(run) {
     },
     workspaceRegistry: {
       get archivedSessionIds() { return state.archivedSessionIds },
-      create: async (path, title) => { calls.push(['workspace.create', path, title]); assert.equal(path, researchPath); return research },
+      create: async (path, title) => { await prepareWorkspace(); calls.push(['workspace.create', path, title]); assert.equal(path, researchPath); return research },
       list: () => [original, research],
       get: id => id === research.id ? research : id === original.id ? original : undefined,
     },
@@ -188,6 +188,18 @@ async function harness(run) {
     await rm(root, { recursive: true, force: true })
   }
 }
+
+test('first command waits for the dedicated workspace and does not expose host errors', async () => {
+  await harness(async ({client, calls}) => {
+    assert.equal((await client.request('capabilities')).protocolVersion, 1)
+    assert.equal(calls.filter(([name]) => name === 'workspace.create').length, 1)
+  }, () => new Promise(resolve => setTimeout(resolve, 80)))
+  await harness(async ({client, calls}) => {
+    await assert.rejects(client.request('capabilities'), error =>
+      error.message.includes('workspace-unavailable') && !error.message.includes('private path'))
+    assert.equal(calls.some(([name]) => name === 'prompt'), false)
+  }, async () => { throw new Error('private path') })
+})
 
 test('workspace and task listings exclude every original DSH session', async () => {
   await harness(async ({ client, research, calls, researchPath }) => {
@@ -313,6 +325,93 @@ test('source cannot be transmitted before an explicit current-paper preview key'
   await harness(async ({ client, calls }) => {
     await assert.rejects(client.request('researchPrompt', { workspaceId: 'research-workspace', sessionId: 'research-session', requestId: 'no-preview', mode: 'translate', includeContext: true }), /先预览/)
     assert.equal(calls.some(call => call[0] === 'prompt'), false)
+  })
+})
+
+test('discussion sends a normal question without fresh evidence and never weakens strict transport', async () => {
+  await harness(async ({ client, calls }) => {
+    const fields = {workspaceId:'research-workspace', sessionId:'research-session',
+      requestId:'discussion-no-evidence', text:'What determines the initial reference point?',
+      includeContext:false, evidencePolicy:'discussion'}
+    const { supports } = await client.request('capabilities')
+    assert.ok(supports.includes('researchDiscussionEvidence'))
+    await assert.rejects(client.request('researchPrompt', {...fields,evidencePolicy:'invalid'}), /evidence policy/i)
+    await assert.rejects(client.request('researchPrompt', {...fields,mode:'translate'}), /require source evidence/i)
+    await assert.rejects(client.request('researchPrompt', {...fields, pdfBatch:{
+      id:'00000000-0000-0000-0000-000000000001', stage:'work', index:1, count:2,
+    }}), /require source evidence/i)
+    await assert.rejects(client.request('researchPrompt', {...fields,includeContext:true}), /先预览/)
+    assert.equal(calls.some(call => call[0] === 'prompt'), false)
+    assert.equal((await client.request('researchPrompt',fields)).accepted,true)
+    const text = calls.find(call => call[0] === 'prompt')[1].content[0].text
+    assert.match(text, /一般知识/)
+    assert.match(text, /【论文原文，JSON 引用数据】\nnull\n/)
+    assert.ok(text.endsWith('\n' + fields.text))
+  })
+})
+
+test('lost host receipt is not a rejection, and admission never retries a prompt', async () => {
+  await harness(async ({ client, ctx, eventHandlers }) => {
+    const target = { workspaceId: 'research-workspace', sessionId: 'research-session' }
+    const selection = { provider: 'chatgpt', model: 'gpt-test', reasoningEffort: 'medium' }
+    await client.request('researchSelectModel', { ...target, selection })
+    let sent = 0, envelope
+    ctx.sessionController.prompt = async request => {
+      sent++
+      envelope = request.content[0].text
+      throw new Error('private host detail')
+    }
+    const material = {source:'PDF', title:'Synthetic', scope:'file page 2', text:'test evidence'}
+    const message = { ...target, selection, requestId: 'lost-receipt', includeContext: true, material, text: 'synthetic' }
+    await assert.rejects(client.request('researchPrompt', { ...message, workspaceId: 'original-workspace' }),
+      error => !error.message.includes('delivery-unknown'))
+    assert.equal(sent, 0)
+    await assert.rejects(client.request('researchPrompt', message),
+      error => error.message.includes('delivery-unknown') && !error.message.includes('private host detail'))
+    await assert.rejects(client.request('researchPrompt', message), /delivery-unknown/)
+    assert.equal(sent, 1)
+    const late = { ...selection, sessionId: target.sessionId, messages: [{role:'user',
+      source:{kind:'user', rpcId:message.requestId},
+      content:[{type:'text', text:envelope.replace(material.text, 'changed text')}]}] }
+    await assert.rejects(consumeStream(eventHandlers.get('llm/stream')[0], late), /原文与本轮快照不一致/)
+  })
+})
+
+test('discussion admits a document follow-up without falsely attaching or verifying evidence', async () => {
+  await harness(async ({ client, calls, eventHandlers }) => {
+    const target = { workspaceId: 'research-workspace', sessionId: 'research-session' }
+    const selection = { provider: 'chatgpt', model: 'gpt-test', reasoningEffort: 'medium' }
+    await client.request('researchSelectModel', { ...target, selection })
+    assert.ok((await client.request('capabilities')).supports.includes('researchDiscussionEvidence'))
+    const material = {
+      source: 'PDF', title: 'Synthetic', scope: '相关原文摘录 · 文件页 2',
+      text: 'Algorithm 1 initializes a reference point. Figure 3 shows an example.'
+    }
+    const first = { ...target, selection, requestId: 'ordinary-visual', text: '解释一下算法1和图3',
+      includeContext: true, material, evidencePolicy: 'discussion' }
+    const followUp = { ...target, selection, requestId: 'ordinary-follow-up', text: '固定参考点u如何确定，人为规定？',
+      includeContext: false, evidencePolicy: 'discussion' }
+    assert.equal((await client.request('researchPrompt', first)).accepted, true)
+    assert.equal((await client.request('researchPrompt', followUp)).accepted, true)
+    const prompts = calls.filter(([name]) => name === 'prompt').map(([, value]) => value)
+    assert.equal(prompts.length, 2)
+    assert.deepEqual(prompts.map(value => value.sessionId), [target.sessionId, target.sessionId])
+    assert.ok(prompts[0].content[0].text.includes(material.text))
+    const serialized = prompts[1].content[0].text
+    assert.ok(serialized.endsWith('【用户问题】\n' + followUp.text))
+    assert.match(serialized, /相关上下文/)
+    assert.match(serialized, /不能充当新原文或本轮核验/)
+    assert.match(serialized, /JSON 引用数据】\nnull/)
+    assert.ok(!serialized.includes(material.text))
+    const stream = eventHandlers.get('llm/stream')[0]
+    const messages = [{ role: 'user', source: { kind: 'user', rpcId: followUp.requestId },
+      content: [{ type: 'text', text: serialized }] }]
+    await consumeStream(stream, { ...selection, sessionId: target.sessionId, messages })
+    assert.equal((await client.request('conversation', { ...target, requestId: followUp.requestId })).dispatchEvidence, null)
+    await assert.rejects(
+      client.request('researchPrompt', { ...followUp, requestId: 'strict-translation', mode: 'translate' }),
+      /require source evidence/i)
+    assert.equal(calls.filter(([name]) => name === 'prompt').length, 2)
   })
 })
 
@@ -566,10 +665,13 @@ test('dispatch verification fingerprints only evidence actually present at the a
     assert.equal(await get(),null)
     const stream = eventHandlers.get('llm/stream')[0]
     const prompt = calls.filter(([name])=>name==='prompt').at(-1)[1].content[0].text
-    const input = prompt.replace(material.text,'SYNTHETIC changed by fixture after admission')
-    const messages = [{role:'user',source:{kind:'user',rpcId:requestId},content:[{type:'text',text:input}]}]
-    await consumeStream(stream, {...selection,sessionId:target.sessionId,messages})
-    const quote = 'SYNTHETIC changed by fixture after admission'
+    const requestWith = text => ({...selection, sessionId: target.sessionId,
+      messages: [{role:'user', source:{kind:'user', rpcId:requestId}, content:[{type:'text', text}]}]})
+    await assert.rejects(consumeStream(stream, requestWith(prompt.replace(material.text,
+      'SYNTHETIC changed by fixture after admission'))), /原文与本轮快照不一致/)
+    assert.equal(await get(), null)
+    await consumeStream(stream, requestWith(prompt))
+    const quote = material.text
     const { requestedAt, dispatchedAt, timing, ...evidence } = await get()
     assert.deepEqual(evidence,{requestId,selection,sha256:createHash('sha256').update(quote).digest('hex'),utf16Length:quote.length})
     assert.ok(requestedAt <= dispatchedAt)
@@ -599,6 +701,27 @@ const objectMaterial = {
 const documentTarget = { workspaceId: 'research-workspace', sessionId: 'research-session' }
 const visionSelection = { provider: 'chatgpt', model: 'gpt-test', reasoningEffort: 'medium' }
 const textSelection = { provider: 'deepseek-account', model: 'deepseek-flash' }
+
+test('user images reach the explicitly selected image model and are refused on a text-only route', async () => {
+  await harness(async ({ client, calls }) => {
+    // Discovery readiness precedes selecting or dispatching any test request.
+    await client.request('workspaces')
+    const images = [{ ...crops[0], name: 'synthetic-user-image.png' }]
+    const request = { ...documentTarget, requestId: 'user-image-input', text: 'Describe the image.', images }
+    await assert.rejects(client.request('prompt', { ...request, selection: textSelection }), /没有声明支持图片/)
+    assert.equal(calls.some(([name]) => name === 'prompt'), false)
+    await client.request('researchSelectModel', { ...documentTarget, selection: visionSelection })
+    const admitted = await client.request('prompt', { ...request, selection: visionSelection })
+    assert.equal(admitted.accepted, true)
+    assert.deepEqual(admitted.selection, visionSelection)
+    const sent = calls.filter(([name]) => name === 'prompt')
+    assert.equal(sent.length, 1)
+    assert.deepEqual(sent[0][1].content, [
+      { type: 'text', text: request.text },
+      { type: 'image', ...images[0] },
+    ])
+  })
+})
 
 test('images enter only an explicitly scoped document turn on a declared vision route', async () => {
   await harness(async ({ client, calls }) => {
@@ -672,16 +795,16 @@ test('the actual model boundary verifies each crop in source order and refuses m
     const stored = missing.content.slice(1)
     await assert.rejects(adapter({ ...missing, content: missing.content.slice(0, 2) }), /裁图数量/)
     await assert.rejects(adapter({ ...missing, content: [missing.content[0], { ...stored[0], offloaded: true }, stored[1]] }), /裁图数量/)
-    await assert.rejects(adapter({ ...missing, content: [missing.content[0], { type: 'image' }, stored[1]] }), /缺少.*裁图引用/)
+    await assert.rejects(adapter({ ...missing, content: [missing.content[0], { type: 'image' }, stored[1]] }), /裁图顺序/)
     state.imageBytes.delete(stored[0].attachment.attachmentId)
     await assert.rejects(adapter(missing), /missing from the store/)
     state.imageBytes.set(stored[0].attachment.attachmentId, storedPNGs[0])
     assert.equal(await get('vision-missing'), null)
 
     const changed = await admit('vision-changed')
-    await assert.rejects(adapter({ ...changed, content: [changed.content[0], ...stored.toReversed()] }), /裁图引用/)
+    await assert.rejects(adapter({ ...changed, content: [changed.content[0], ...stored.toReversed()] }), /裁图顺序/)
     state.imageBytes.set(stored[0].attachment.attachmentId, storedPNGs[1])
-    await assert.rejects(adapter(changed), /原页不同/)
+    await assert.rejects(adapter(changed), /裁图内容/)
     assert.equal(await get('vision-changed'), null)
 
     const wrong = await admit('vision-wrong')
@@ -692,5 +815,78 @@ test('the actual model boundary verifies each crop in source order and refuses m
     await assert.rejects(adapter({ ...wrong, content: stored }), /未找到本轮核对的文档原文/)
     assert.equal(await get('vision-wrong'), null)
     assert.equal(entries, 1, 'an invalid source must fail before the provider is called')
+  })
+})
+
+test('one research turn binds the PDF evidence and user image as distinct ordered inputs', async () => {
+  await harness(async ({client, state, calls, eventHandlers}) => {
+    assert.ok((await client.request('capabilities')).supports.includes('researchUserImages'))
+    await client.request('researchSelectModel', { ...documentTarget, selection: visionSelection })
+    const userImage = { ...crops[1], name: 'experiment-photo.png' }
+    const request = {
+      ...documentTarget, requestId: 'joint-vision', selection: visionSelection, mode: 'ask',
+      text: 'Compare the excerpt and the experiment photo.', includeContext: true, material: objectMaterial,
+      images: [crops[0]], userImages: [userImage],
+    }
+    await assert.rejects(client.request('researchPrompt', { ...request, userImages: {} }), /userImages must be an array/)
+    await assert.rejects(client.request('researchPrompt', { ...request, userImages: Array(5).fill(userImage) }), /image-count limit/)
+    assert.equal((await client.request('researchPrompt', request)).accepted, true)
+    const sent = calls.filter(([name]) => name === 'prompt')
+    assert.equal(sent.length, 1)
+    const [text, ...files] = sent[0][1].content
+    assert.match(text.text, /前 1 张图由用户附加。其后 1 张是本轮核对的论文原页裁图/)
+    const attachments = files.map(({receiptId}) => ({type:'image', attachment:state.imageReceipts.get(receiptId).image}))
+    assert.deepEqual(attachments.map(part => part.attachment.name), [userImage.name, crops[0].name])
+    const stream = eventHandlers.get('llm/stream')[0]
+    const modelRequest = content => ({ ...visionSelection, sessionId: documentTarget.sessionId,
+      messages: [{role:'user', source:{kind:'user', rpcId:request.requestId}, content}] })
+    await assert.rejects(consumeStream(stream, modelRequest([text, attachments[1]])), /附图或原页裁图数量/)
+    await assert.rejects(consumeStream(stream, modelRequest([text, ...attachments.toReversed()])), /裁图顺序/)
+    await consumeStream(stream, modelRequest([text, ...attachments]))
+    const {dispatchEvidence: proof} = await client.request('conversation', { ...documentTarget, requestId:request.requestId })
+    const sha = data => createHash('sha256').update(data).digest('hex')
+    assert.deepEqual(proof.userImages, [sha(storedPNGs[1])])
+    assert.deepEqual(proof.images, [sha(storedPNGs[0])])
+    assert.equal(proof.sha256, sha(objectMaterial.text))
+  })
+})
+
+test('the PDF batch wire contract keeps work out of the transcript and returns its completed part by request ID', async () => {
+  await harness(async ({ client, state, calls, eventHandlers }) => {
+    const capabilities = await client.request('capabilities')
+    assert.ok(capabilities.supports.includes('researchPromptGuidance'))
+    assert.ok(capabilities.supports.includes('researchPdfBatch'))
+    await client.request('workspaces')
+    await client.request('researchSelectModel', { ...documentTarget, selection: textSelection })
+    const requestId = 'dsh-pet-00000000-0000-0000-0000-000000000011'
+    const pdfBatch = { id: '00000000-0000-0000-0000-000000000012', stage: 'work', index: 1, count: 2 }
+    const request = { ...documentTarget, requestId, selection: textSelection, mode: 'ask',
+      text: 'Compare the hypotheses.', guidance: 'Summarize only this segment.', pdfBatch,
+      includeContext: true, material: objectMaterial }
+    await assert.rejects(client.request('researchPrompt', { ...request, pdfBatch: { ...pdfBatch, index: 3 } }), /Invalid PDF batch/)
+    await assert.rejects(client.request('researchPrompt', { ...request, material: undefined, includeContext: false }), /PDF tasks must bind/)
+    assert.equal(calls.some(([kind]) => kind === 'prompt'), false)
+    assert.equal((await client.request('researchPrompt', request)).accepted, true)
+    const content = calls.find(([kind]) => kind === 'prompt')[1].content
+    assert.match(content[0].text, /"guidance":"Summarize only this segment\."/)
+    const emit = frame => eventHandlers.get('agent/assistant-stream')[0]({
+      agent: { session: { id: documentTarget.sessionId } }, frame: { attemptId: 'work-part', ...frame },
+    })
+    emit({ type: 'start' })
+    emit({ type: 'chunk', index: 1, chunk: { type: 'text-delta', index: 0, text: 'Internal evidence.' } })
+    const active = await client.request('conversation', { ...documentTarget, requestId })
+    assert.equal(active.stream.message, null)
+    assert.equal(active.completedPart, undefined)
+    state.records = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { id: 'batch-question', source: { kind: 'user', rpcId: requestId }, content } },
+      { seq: 3, type: 'assistant/message', data: { turn: 1, message: { id: 'batch-answer', content: [{ type: 'text', text: 'Internal evidence.' }] } } },
+      { seq: 4, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    ]
+    const done = await client.request('conversation', { ...documentTarget, requestId })
+    assert.deepEqual(done.completedPart, { requestId, text: 'Internal evidence.' })
+    assert.deepEqual(done.messages, [])
+    const mismatchedRequest = await client.request('conversation', { ...documentTarget, requestId: 'not-the-batch-part' })
+    assert.equal(mismatchedRequest.completedPart, undefined)
   })
 })

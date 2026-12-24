@@ -20,6 +20,8 @@ struct ResearchMaterial: Equatable, Sendable {
     var fileReference: ResearchFileReference? = nil
     var localWebURL: String? = nil
     var zoteroLocation: ResearchZoteroLocation? = nil
+    // Captured for local attachment binding only. It is never a bridge field.
+    var zoteroPDF: ResearchZoteroPDF? = nil
     var selectionIsComplete = false
     var pdfIndex: ResearchPDFIndex? = nil
     var pdfPages: String? = nil
@@ -106,7 +108,9 @@ struct ResearchMaterial: Equatable, Sendable {
             throw ResearchMaterialError.message("完整选区与相关文件摘录合计超出单次材料上限。请缩小选区或单独提问。")
         }
         let origin = reviewedOrder ? "经用户对照采用的候选顺序。 " : ""
-        let scope = Self.bounded(origin + "主要来源为" + source + "选区；另附会话文件「" + background.title + "」" + range + "的相关摘录。", limit: 512)
+        let gaps = (background.evidenceChecks ?? []).filter { $0.hasGap }
+        let coverage = gaps.isEmpty ? "" : "部分文件证据 · 缺失：" + Self.bounded(gaps.map(\.target).joined(separator: "、"), limit: 260) + "。"
+        let scope = Self.bounded(origin + coverage + "主要来源为" + source + "选区；另附会话文件「" + background.title + "」" + range + "的相关摘录。", limit: 512)
         let excerpts = (verifiedExcerpts ?? []).map { $0.shifted(by: selectionHeading.utf16.count) }
             + (background.verifiedExcerpts ?? []).map { $0.shifted(by: prefix.utf16.count, kind: .context) }
         return Self(id: id, source: "选区与会话文件", title: title, text: body, scope: scope, url: url, page: page,
@@ -262,7 +266,8 @@ struct ResearchMaterialCard: View {
                 } label: {
                     Label("选取文字", systemImage: "text.viewfinder")
                 }
-                .help("预览原应用当前高亮的文字。")
+                .help(command.selectionMayReplaceClipboard ? "WPS 可能替换或清空剪贴板。请核对取词预览。" : "预览原应用当前高亮的文字。")
+                .accessibilityHint(command.selectionMayReplaceClipboard ? "WPS 可能替换或清空剪贴板" : "仅读取并预览选区")
                 .disabled(command.pdfRequestRunning || command.choosingResearchFile || command.retirementInProgress)
                 Button { chooseFile() } label: {
                     Label("选择文件…", systemImage: "paperclip")
@@ -279,6 +284,10 @@ struct ResearchMaterialCard: View {
             }
             .buttonStyle(ResearchToolbarButton(filled: true))
             .controlSize(.small)
+            if command.selectionMayReplaceClipboard {
+                Text("WPS 取词可能替换或清空剪贴板，请核对预览。")
+                    .font(.caption).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if command.capturingSelection {
                 HStack {
                     Text("正在读取本次选区…").font(.caption).foregroundStyle(.secondary)
@@ -292,7 +301,7 @@ struct ResearchMaterialCard: View {
                     HStack(spacing: 5) {
                         Text("选区 · " + selected.source)
                             .font(.caption.weight(.semibold)).fixedSize()
-                        Text([selected.title, selected.page.map { "页标签 " + $0 }].compactMap { $0 }.joined(separator: " · "))
+                        Text([selected.title, selectionPage(selected)].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(scheme == .dark ? palette.secondary : .secondary)
                             .lineLimit(1).truncationMode(.middle)
                             .help([selected.title, selected.localWebURL ?? selected.url, selected.page.map { "页标签 " + $0 }]
@@ -329,8 +338,8 @@ struct ResearchMaterialCard: View {
                             if command.clipboardCopyRevision != nil {
                                 Button("粘贴选区") { command.pasteResearchSelection() }
                             }
-                            if command.hasSelectionFailure && command.appMaterial != nil {
-                                Button("使用上次选区") { command.dismissResearchSelectionError() }
+                            if command.hasSelectionFailure && command.appMaterial != nil && !command.loadingResearchFile {
+                                Button("使用上次选区") { command.reusePreviousSelection() }
                             }
                         }.controlSize(.small)
                     }
@@ -341,8 +350,18 @@ struct ResearchMaterialCard: View {
                     let index = command.fixedMaterial?.pdfIndex
                     HStack(alignment: .top, spacing: 5) {
                         ResearchPDFCardContent(metadata: index?.metadata ?? ResearchPDFMetadata(), filename: name,
-                                               status: pdfStatus(index), statusDetail: command.materialError ?? index?.status)
+                                               status: pdfStatus(index), statusDetail: index?.status ?? command.materialError)
                         fileMenu
+                    }
+                    if index != nil, let error = command.materialError {
+                        Text(error).font(.caption).foregroundStyle(palette.secondary).textSelection(.enabled)
+                    }
+                    if index?.canRequestOCR == true && !command.loadingResearchFile {
+                        Button("本机 OCR 识别缺字页") { command.recognizePDFScans() }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .disabled(command.pdfRequestRunning || command.choosingResearchFile || command.retirementInProgress)
+                            .accessibilityHint("仅在此设备识别。逐字引用前请核对原页。")
                     }
                 } else {
                     HStack(spacing: 5) {
@@ -407,16 +426,18 @@ struct ResearchMaterialCard: View {
     }
 
     private func pdfStatus(_ index: ResearchPDFIndex?) -> String {
-        command.materialError ?? index?.cardStatus ?? (command.loadingResearchFile ? "正在读取…" : "尚无可用原文")
+        index?.cardStatus ?? command.materialError ?? (command.loadingResearchFile ? "正在读取…" : "尚无可用原文")
+    }
+
+    private func selectionPage(_ material: ResearchMaterial) -> String? {
+        if let page = material.zoteroLocation?.physicalPage { return "PDF 文件第 \(page) 页" }
+        return material.page.map { "页标签 " + $0 }
     }
 
     private var fileMenu: some View {
         Menu {
-            if let index = command.fixedMaterial?.pdfIndex {
+            if command.fixedMaterial?.pdfIndex != nil {
                 Button("打开完整文件") { command.openAssociatedFile() }
-                if index.canRequestOCR {
-                    Button("本机 OCR 识别缺字页") { command.recognizePDFScans() }
-                }
                 Button("翻译整篇 PDF") { command.submitWholePDF(.translation) }
                     .disabled(!command.canUseAssociatedFile)
                 Button("分析整篇 PDF") { command.submitWholePDF(.analysis) }

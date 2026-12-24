@@ -54,11 +54,15 @@ test('current selections are read on demand and cleared immediately, with bounde
   assert.deepEqual(core.readerSelection(reader,false),{error:'NO_SELECTION'});
 });
 
-function fixture() {
-  const data = new Map([['/profile/dsh-companion-bridge/pairing.json', JSON.stringify({ token: TOKEN, version: 1 })], ['/cache/current-paper.txt', 'Original paper evidence.']]);
+function fixture(code = name => fs.readFileSync(path.join(root, name), 'utf8')) {
+  const data = new Map([['/profile/dsh-companion-bridge/pairing.json',
+    JSON.stringify({ token: TOKEN, version: 1, endpoint: 'http://127.0.0.1:23119/dsh-companion/context' })],
+    ['/cache/current-paper.txt', 'Original paper evidence.']]);
   const permissions = new Map();
   const types = new Map([['/profile/dsh-companion-bridge', 'directory']]);
   const readPaths = [];
+  const fileStats = new Map();
+  const writePaths = [];
   const missingResult = 12345;
   const events = new Map();
   let selectedAttachmentID = 42;
@@ -78,7 +82,10 @@ function fixture() {
       isSymlink: () => types.get(p) === 'symlink',
       exists: () => types.has(p) || data.has(p),
       isDirectory: () => types.get(p) === 'directory',
-      isFile: () => types.get(p) === 'regular' || (!types.has(p) && data.has(p))
+      isFile: () => types.get(p) === 'regular' || (!types.has(p) && data.has(p)),
+      get fileSize() { return fileStats.get(p)?.bytes ?? (data.has(p) ? Buffer.byteLength(data.get(p)) : undefined); },
+      get permissions() { return permissions.get(p) ?? 0o600; },
+      get lastModifiedTime() { return fileStats.get(p)?.modifiedMs; }
     }) },
     getMainWindow: () => ({ Zotero_Tabs: { selectedType: 'reader', selectedID: 'reader-42' } }),
     Reader: {
@@ -100,14 +107,97 @@ function fixture() {
       setPermissions: async (p, mode) => permissions.set(p, mode),
       exists: async p => data.has(p),
       readUTF8: async p => { readPaths.push(p); return data.get(p); },
-      writeUTF8: async (p, value) => data.set(p, value),
+      writeUTF8: async (p, value, options) => { writePaths.push({p, options}); data.set(p, value); },
       stat: async p => ({ type: 'regular', size: Buffer.byteLength(data.get(p)) }),
       read: async (p, opts) => { readPaths.push(p); if (onRead) onRead(); return Buffer.from(data.get(p)).subarray(0, opts.maxBytes); }
     },
-    Services: { appShell: { hiddenDOMWindow: { crypto: crypto.webcrypto } }, scriptloader: { loadSubScript: (_url, scope) => vm.runInNewContext(fs.readFileSync(path.join(root, 'core.js'), 'utf8'), scope) } }
+    Services: { appShell: { hiddenDOMWindow: { crypto: crypto.webcrypto } }, scriptloader: { loadSubScript: (_url, scope) => vm.runInNewContext(code('core.js'), scope) } }
   });
-  vm.runInContext(fs.readFileSync(path.join(root, 'bootstrap.js'), 'utf8'), sandbox);
-  return { sandbox, Zotero, view, events, data, types, readPaths, permissions, switchPaper: () => { selectedAttachmentID = 43; }, setOnRead: callback => { onRead = callback; } };
+  vm.runInContext(code('bootstrap.js'), sandbox);
+  return { sandbox, Zotero, view, events, data, types, fileStats, readPaths, writePaths, permissions, switchPaper: () => { selectedAttachmentID = 43; }, setOnRead: callback => { onRead = callback; } };
+}
+
+const pairingPath = '/profile/dsh-companion-bridge/pairing.json';
+function repair(f) {
+  const source = fs.readFileSync(path.join(root, 'repair-rollback-port.js'), 'utf8');
+  return vm.runInContext('(async function(){\n' + source + '\n})()', f.sandbox);
+}
+
+test('rollback repair refuses other versions, redirects, unsafe paths and service changes', async () => {
+  const f = fixture();
+  await f.sandbox.startup({rootURI:'test://bridge/'});
+  f.Zotero.Server.port = 25319;
+  assert.match(await repair(f), /未修改/);
+  f.Zotero.ResearchCompanionContextBridgeStatus = {version:'0.1.7', phase:'ready'};
+  f.types.set(pairingPath, 'symlink');
+  assert.match(await repair(f), /不安全/);
+  f.types.delete(pairingPath);
+  f.permissions.set(pairingPath, 0o644);
+  assert.match(await repair(f), /不安全/);
+  f.permissions.set(pairingPath, 0o600);
+  const raw = f.data.get(pairingPath);
+  f.data.set(pairingPath, raw.replace('127.0.0.1', 'example.com'));
+  assert.match(await repair(f), /格式异常/);
+  f.data.set(pairingPath, raw);
+  const changed = repair(f);
+  f.Zotero.Server.port = 25320;
+  assert.match(await changed, /变化/);
+  assert.equal(f.writePaths.length, 0);
+  assert.match(await repair(f), /已修复/);
+  assert.deepEqual(JSON.parse(f.data.get(pairingPath)), {...JSON.parse(raw), endpoint:'http://127.0.0.1:25320/dsh-companion/context'});
+  assert.match(await repair(f), /已匹配/);
+  assert.equal(f.writePaths.length, 1);
+});
+
+if (process.env.RC_TEST_XPI_017 && process.env.RC_TEST_XPI_019) {
+  test('stock 0.1.7 → 0.1.9 → 0.1.7 bootstrap lifecycle with simulated Zotero APIs', async () => {
+    const {execFileSync} = require('node:child_process');
+    function archive(file, hash) {
+      const name = path.resolve(file);
+      assert.equal(crypto.createHash('sha256').update(fs.readFileSync(name)).digest('hex'), hash);
+      return entry => execFileSync('/usr/bin/unzip', ['-p', name, entry], {encoding:'utf8'});
+    }
+    const old = archive(process.env.RC_TEST_XPI_017,'b05e482c01971cdba02b7fefe4ce3c710d0a8801dec16512263d2268228ca9d7');
+    const next = archive(process.env.RC_TEST_XPI_019,'64d6efff69530f0459f0879bc30de4ad86f856a43006bc2be461d88244c2822e');
+    let pairing;
+    for (const [code, port, version, stale] of [[old,23119,'0.1.7'],[next,25319,'0.1.9'],[old,23119,'0.1.7',true]]) {
+      const f = fixture(code);
+      f.Zotero.Server.port = port;
+      if (pairing) f.data.set(pairingPath, pairing);
+      await f.sandbox.startup({rootURI:'test://bridge/'});
+      const status = f.Zotero.ResearchCompanionContextBridgeStatus;
+      assert.equal(status.version, version);
+      assert.equal(status.phase, 'ready');
+      if (stale) {
+        assert.equal(f.data.get(pairingPath), pairing);
+        assert.match(JSON.parse(pairing).endpoint, /:25319\//);
+        assert.match(await repair(f), /已修复/);
+        assert.equal(f.permissions.get(pairingPath), 0o600);
+      }
+      pairing = f.data.get(pairingPath);
+      assert.equal(JSON.parse(pairing).token, TOKEN);
+      assert.equal(JSON.parse(pairing).endpoint, 'http://127.0.0.1:' + port + core.ENDPOINT_PATH);
+      const endpoint = new f.Zotero.Server.Endpoints[core.ENDPOINT_PATH]();
+      const win = {Zotero_Tabs:{selectedID:'Reader-1',selectedType:'reader'},document:{hasFocus:()=>true}};
+      f.sandbox.Services.focus = {activeWindow:win};
+      const reader = {itemID:42,_item:f.Zotero.Items.get(42),_internalReader:{_lastView:f.view}};
+      f.Zotero.getMainWindow = () => win;
+      f.Zotero.Reader.getByTabID = () => reader;
+      f.view._iframeWindow.document.hasFocus = () => true;
+      f.view._selectionRanges = [{text:'核对 Ω 137', position:{pageIndex:2}}];
+      const requestId = crypto.randomUUID();
+      const reply = await endpoint.init(request({headers:{...headers(),host:'127.0.0.1:' + port},
+        searchParams:new URLSearchParams({selection:'live',requestId})}));
+      assert.equal(reply[0], 200);
+      const live = body(reply).liveSelection;
+      assert.equal(live.requestId, requestId);
+      assert.equal(live.text, '核对 Ω 137');
+      assert.equal(live.location.pageIndex, 2);
+      assert.equal(live.location.attachmentKey,'PDF00042');
+      f.sandbox.shutdown();
+      assert.equal(f.Zotero.Server.Endpoints[core.ENDPOINT_PATH], undefined);
+    }
+  });
 }
 
 function body(result) { return JSON.parse(result[2]); }
@@ -236,6 +326,26 @@ test('fresh pairing creates only its private storage and never exposes the secre
   f.sandbox.shutdown();
 });
 
+test('a restarted bridge updates only the bound pairing endpoint and preserves authentication', async () => {
+  const f = fixture();
+  const path = '/profile/dsh-companion-bridge/pairing.json';
+  const original = JSON.parse(f.data.get(path));
+  await f.sandbox.startup({ rootURI: 'test://bridge/' });
+  assert.equal(f.writePaths.length, 0);
+  f.sandbox.shutdown();
+
+  f.Zotero.Server.port = 25319;
+  await f.sandbox.startup({ rootURI: 'test://bridge/' });
+  assert.deepEqual(JSON.parse(f.data.get(path)), { ...original, endpoint: 'http://127.0.0.1:25319/dsh-companion/context' });
+  assert.equal(f.writePaths.length, 1);
+  assert.equal(f.writePaths[0].p, path);
+  assert.match(f.writePaths[0].options.tmpPath, /^\/profile\/dsh-companion-bridge\/\.pairing-[a-f0-9-]+\.tmp$/);
+  assert.equal(f.permissions.get(path), 0o600);
+  const endpoint = new f.Zotero.Server.Endpoints[core.ENDPOINT_PATH]();
+  assert.equal((await endpoint.init(request()))[0], 403);
+  assert.equal((await endpoint.init(request({headers: { ...headers(), host: '127.0.0.1:25319' }})))[0], 200);
+  f.sandbox.shutdown();
+});
 
 test('startup completes without waiting for UI readiness and uses only loader-provided globals', async () => {
   const f = fixture();
@@ -381,4 +491,58 @@ test('live replies are tagged with the active attachment and reject a changed ta
   const changed=send();
   assert.equal(changed[0],409);
   assert.equal(JSON.parse(changed[2]).error,'SOURCE_CHANGED');
+});
+
+test('active PDF path and file version are returned only to a paired, opt-in live request', async () => {
+  const f = fixture();
+  const win = {Zotero_Tabs:{selectedID:'Reader-1',selectedType:'reader'},document:{hasFocus:()=>true}};
+  f.sandbox.Services.focus = {activeWindow: win};
+  const view = {_iframeWindow:{document:{hasFocus:()=>true,activeElement:{}}},
+    _selectionRanges:[{text:'Exact local PDF selection.',position:{pageIndex:0}}]};
+  const attachment = f.Zotero.Items.get(42);
+  attachment.isStoredFileAttachment = () => true;
+  attachment.attachmentPath = 'storage:fixture.pdf';
+  const stored = '/storage/PDF00042/fixture.pdf';
+  f.Zotero.Attachments = {
+    getStorageDirectory: a => { assert.equal(a, attachment); return {path:'/storage/PDF00042'}; },
+    LINK_MODE_LINKED_FILE: 2, BASE_PATH_PLACEHOLDER:'attachments:',
+    resolveRelativePath: raw => { assert.equal(raw, 'attachments:linked.pdf'); return '/linked/linked.pdf'; }
+  };
+  f.types.set(stored, 'regular');
+  f.fileStats.set(stored, {bytes:65536, modifiedMs:1794700000000});
+  const reader = {itemID:42,_item:attachment,_internalReader:{_lastView:view}};
+  f.Zotero.getMainWindow = () => win;
+  f.Zotero.Reader.getByTabID = () => reader;
+  await f.sandbox.startup({rootURI:'test://bridge/'});
+  const endpoint = new f.Zotero.Server.Endpoints[core.ENDPOINT_PATH]();
+  const requestId = '00000000-0000-4000-8000-000000000004';
+  const live = () => new URLSearchParams({selection:'live', requestId});
+  const optedHeaders = () => ({...headers(), 'X-Research-Companion-Local-PDF':'1'});
+  const read = () => endpoint.init(request({headers:optedHeaders(), searchParams:live()}));
+  assert.equal(body(await endpoint.init(request({searchParams:live()}))).liveSelection.pdfFile, undefined);
+  assert.equal(body(await endpoint.init(request({headers:optedHeaders()}))).pdfFile, undefined);
+  assert.equal((await endpoint.init(request({headers:{host:'127.0.0.1:23119','X-Research-Companion-Local-PDF':'1'},
+    searchParams:live()})))[0], 403);
+  const selected = body(await read()).liveSelection;
+  assert.deepEqual(selected.pdfFile, {path:stored, bytes:65536, modifiedMs:1794700000000, attachmentID:42,
+    attachmentKey:'PDF00042', library:'library'});
+  assert.equal(selected.text, 'Exact local PDF selection.');
+  f.types.set(stored, 'symlink');
+  assert.equal(body(await read()).liveSelection.pdfFile, undefined);
+  const linked = '/linked/linked.pdf';
+  f.types.set(linked, 'regular');
+  f.fileStats.set(linked, {bytes:12, modifiedMs:1794700000001});
+  attachment.isStoredFileAttachment = () => false;
+  attachment.attachmentLinkMode = 2;
+  attachment.attachmentPath = 'attachments:linked.pdf';
+  assert.equal(body(await read()).liveSelection.pdfFile.path, linked);
+  attachment.attachmentPath = 'AAAAlegacyAliasMustNotBeMigrated';
+  assert.equal(body(await read()).liveSelection.pdfFile, undefined);
+  attachment.attachmentPath = '/linked/linked.pdf';
+  reader._item = {...attachment, key:'DIFF0001'};
+  assert.equal(body(await read()).liveSelection.pdfFile, undefined);
+  reader._item = attachment;
+  f.fileStats.set(linked, {get bytes() { win.Zotero_Tabs.selectedID = 'Reader-2'; return 12; }, modifiedMs:1794700000001});
+  assert.equal((await read())[0], 409);
+  f.sandbox.shutdown();
 });

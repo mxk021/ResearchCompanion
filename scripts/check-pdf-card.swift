@@ -148,13 +148,64 @@ struct PDFCardCheck {
         let contents = saved.noteContents()
         precondition(contents.quotations.map(\.text) == [evidence.text])
         precondition(contents.exportWarning == nil)
+        precondition(saved.coverageLabel == "已定位原文范围")
+        precondition(saved.sourcePresentation?.details.contains("不保证逐字一致") == true)
+        var tentative = evidence
+        tentative.evidenceChecks?.append(.readingOrder)
+        let candidate = ResearchPDFReviewRequired(reason: "顺序待确认", pages: [2], materials: [tentative])
+        try store.record(session: "review", requestID: "fixture", material: candidate.acceptingOrder()[0])
+        let reviewed = ResearchAnswerSource(session: "review", answer: answer, store: reopened, includePositions: false)
+        precondition(reviewed.coverageLabel == "阅读顺序由用户确认")
+        let reviewedNote = reviewed.markdown(interpretation: "测试", supplement: "", savedAt: Date())
+        precondition(reviewedNote.contains("未自动核实顺序") && reviewedNote.contains(evidence.text))
+        precondition(!reviewedNote.contains("未完整核验的证据"))
+        var exact = evidence
+        for (name, expected) in [("located", "已定位原文范围"), ("partial", "原文部分核验")] {
+            if name == "partial" { exact.evidenceChecks?.append(.init(kind: .definition, target: "缺失定义", status: .missing)) }
+            try store.record(session: name, requestID: "fixture", material: exact)
+            let source = ResearchAnswerSource(session: name, answer: answer, store: reopened, includePositions: false)
+            let markdown = source.markdown(interpretation: "测试", supplement: "", savedAt: Date())
+            precondition(source.coverageLabel == expected && source.sourcePresentation?.details.contains(expected) == true)
+            precondition(markdown.contains(expected) && markdown.contains("推断") && markdown.contains(evidence.text))
+            precondition(markdown.contains("不保证逐字一致"))
+            precondition(markdown.contains("缺失定义") == (name == "partial"))
+        }
         var legacyMaterial = evidence
         legacyMaterial.verifiedExcerpts = nil
         try store.record(session: "legacy", requestID: "fixture", material: legacyMaterial)
         let legacySource = ResearchAnswerSource(session: "legacy", answer: answer, store: reopened, includePositions: false)
         let legacyContents = legacySource.noteContents()
+        precondition(legacySource.coverageLabel == "原文未核验")
         precondition(legacyContents.quotations.isEmpty && legacySource.sourcePresentation?.objects == nil)
+        precondition(legacySource.sourcePresentation?.warning == nil)
         precondition(legacyContents.exportWarning?.contains("没有可核验的文字摘录") == true)
+        let plainAnswer = ResearchChatMessage(id: "plain", role: "assistant", text: "Local answer", originalPrompt: nil, reply: nil)
+        let noSource = ResearchAnswerSource(session: "test", answer: plainAnswer, store: reopened)
+        precondition(noSource.sourcePresentation == nil && noSource.directTarget == nil)
+        precondition(noSource.descriptionLines.contains { $0.contains("没有已记录的材料") })
+
+        let noEvidence = ResearchReplyContext(question: question, questionId: "none", requestId: "none", time: nil, material: nil)
+        let discussion = ResearchAnswerSource(session: "test", answer: ResearchChatMessage(
+            id: "model", role: "assistant", text: "Synthetic", originalPrompt: nil, reply: noEvidence), store: reopened)
+        precondition(discussion.coverageLabel == "无原文依据 · 可能含模型推断" && discussion.directTarget == nil)
+        precondition(discussion.markdown(interpretation: "测试", supplement: "", savedAt: Date()).contains(discussion.coverageLabel))
+
+        var ocrEvidence = evidence
+        ocrEvidence.verifiedExcerpts = [.init(kind: .body,
+            range: NSRange(location: 0, length: evidence.text.utf16.count), title: evidence.title, page: 2, ocr: true)]
+        try store.record(session: "ocr", requestID: "fixture", material: ocrEvidence)
+        let ocrSource = ResearchAnswerSource(session: "ocr", answer: answer, store: reopened, includePositions: false)
+        precondition(ocrSource.coverageLabel == "OCR 摘录待核对")
+        precondition(ocrSource.local?.verifiedExcerpts == nil && ocrSource.sourcePresentation?.canOpen == true)
+        precondition(ocrSource.sourcePresentation?.warningLabel == "OCR 摘录待核对")
+        precondition(ocrSource.descriptionLines.contains { $0.contains("引用前请对照原页") })
+        let ocrNote = ocrSource.noteContents()
+        precondition(ocrNote.quotations.map(\.text) == [evidence.text] && ocrNote.exportWarning?.contains("OCR") == true)
+        precondition(ocrSource.markdown(interpretation: "测试", supplement: "", savedAt: Date()).contains("引用前请对照原页"))
+        ocrEvidence.verifiedExcerpts?[0].range = NSRange(location: evidence.text.utf16.count, length: 1)
+        try store.record(session: "ocr-invalid", requestID: "fixture", material: ocrEvidence)
+        let invalidOCR = ResearchAnswerSource(session: "ocr-invalid", answer: answer, store: reopened, includePositions: false)
+        precondition(invalidOCR.sourcePresentation?.warning == nil && invalidOCR.noteContents().quotations.isEmpty)
 
         var copied = try ResearchMaterial.selection("WPS copy — 原文\r\n第二行  ", source: "WPS", title: "Copy fixture")
         copied.scope = "用户确认使用 · 出处未独立核验"

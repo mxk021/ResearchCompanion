@@ -61,8 +61,10 @@ struct ResearchTranscript: NSViewRepresentable {
             private func wire(_ row: ResearchChatMessage, streaming: Bool) -> [String: Any] {
                 var values: [String: Any] = ["id": Self.id(row), "role": row.role, "text": row.text,
                     "original": row.originalPrompt ?? "", "streaming": streaming]
-                if !streaming, row.role == "assistant", row.reply?.material != nil,
-                   let source = ResearchAnswerSource(session: session, answer: row, includePositions: false).sourcePresentation {
+                if !streaming, row.role == "assistant" {
+                    let evidence = ResearchAnswerSource(session: session, answer: row, includePositions: false)
+                    values["coverage"] = evidence.coverageLabel
+                    guard let source = evidence.sourcePresentation else { return values }
                     // Display metadata only. Native retains the URL and file identity.
                     values["sourceDisplay"] = source.display
                     values["sourceTitle"] = source.title
@@ -70,6 +72,7 @@ struct ResearchTranscript: NSViewRepresentable {
                     if let objects = source.objects { values["sourceObjects"] = objects }
                     values["sourceDetails"] = source.details
                     if let warning = source.warning { values["sourceWarning"] = warning }
+                    if let label = source.warningLabel { values["sourceWarningLabel"] = label }
                     values["canOpenSource"] = source.canOpen
                 }
                 return values

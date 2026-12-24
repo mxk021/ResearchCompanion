@@ -125,13 +125,13 @@ struct DSHPetComposerView: View {
                 .lineLimit(2)
             Spacer(minLength: 2)
             if canDiscard {
-                Button("丢弃") {
+                Button("结束核对") {
                     command.discardPendingSubmission()
                 }
                 .buttonStyle(.link)
                 .font(.system(size: 10, weight: .medium))
-                .help("丢弃这条未确认消息；未修改且无附件的草稿会一并清空。如果消息已送达，重发可能重复")
-                .accessibilityLabel("丢弃未确认消息")
+                .help("保留草稿。请先核对是否送达，重发可能重复。")
+                .accessibilityLabel("保留草稿并结束核对")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -307,6 +307,7 @@ struct DSHPetTextView: NSViewRepresentable {
     let onSubmit: () -> Void
     let onEscape: () -> Void
     let focusRequest: Int
+    var acceptsImageAttachments = false
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -337,6 +338,19 @@ struct DSHPetTextView: NSViewRepresentable {
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         scroll.documentView = textView
+        if acceptsImageAttachments {
+            let coordinator = context.coordinator
+            textView.imagePasteboardTypes = ResearchDraftImageInput.pasteboardTypes
+            textView.imagePasteboardHandler = { [weak coordinator] board in
+                coordinator?.parent.command.addImageFromPasteboard(board) ?? false
+            }
+            textView.imageDragOperation = { [weak coordinator] board in
+                guard let coordinator, ResearchDraftImageInput.hasImage(on: board) else { return nil }
+                return coordinator.parent.command.canImportDraftImages ? .copy : []
+            }
+            let existing = textView.registeredDraggedTypes
+            textView.registerForDraggedTypes(existing + textView.imagePasteboardTypes.filter { !existing.contains($0) })
+        }
 
         DispatchQueue.main.async {
             scroll.window?.makeFirstResponder(textView)

@@ -4,6 +4,7 @@ import argparse
 import gzip
 import io
 import json
+import re
 from pathlib import Path
 import tarfile
 
@@ -19,6 +20,16 @@ files = {name: root / name for name in ('package.json', 'cordis.patch.yml', 'LIC
 files['README.md'] = root / ('docs/SETUP.md' if options.public else 'README.md')
 for name in ('index', 'client', 'ResearchContext', 'ResearchSessionIndex'):
     files[f'lib/{name}.js'] = root / 'lib' / f'{name}.js'
+
+# Read transitive chunks when the JS builder emitted them. The release build
+# ordinarily emits standalone entries. Scan the same graph on both hosts.
+bundles = [source for name, source in files.items() if name.startswith('lib/')]
+for source in bundles:
+    for chunk in re.findall(r'''["']\./([\w-]+-[\w-]+\.js)["']''', source.read_text(encoding='utf-8')):
+        name = f'lib/{chunk}'
+        if name not in files:
+            files[name] = root / name
+            bundles.append(files[name])
 for source in sorted((root / 'src').glob('*.ts')):
     name = 'lib/types/' + source.stem + '.d.ts'
     files[name] = root / name

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreText
 
 /// Run against the isolated socket from check-long-pdf.py. No desktop source, general pasteboard,
 /// live library, existing session, or provider is involved.
@@ -154,7 +155,187 @@ import ApplicationServices
         }
     }
 
+    @MainActor static func checkZotero(_ client: DSHPetCommandClient, folder: URL) async throws {
+        let port = try ResearchZoteroSelection.localPort(for: "http://127.0.0.1:25319/dsh-companion/context")
+        precondition(port == 25319)
+        for endpoint in ["http://127.0.0.1:0/dsh-companion/context", "http://example.com:23119/dsh-companion/context",
+                         "http://127.0.0.1:23119/dsh-companion/context#fragment", "http://127.0.0.1:65536/dsh-companion/context"] {
+            expect(.zoteroBridge) { try ResearchZoteroSelection.localPort(for: endpoint) }
+        }
+        let id = UUID()
+        let wrongZotero = try JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": ["text": "old", "title": "T", "requestId": UUID().uuidString]])
+        expect(.sourceChanged) { try ResearchZoteroSelection.decode(wrongZotero, status: 200, requestID: id) }
+        let cachedZotero = try JSONSerialization.data(withJSONObject: ["ok": true, "selection": ["text": "cache"], "fulltext": ["text": "whole document"]])
+        expect(.zoteroBridge) { try ResearchZoteroSelection.decode(cachedZotero, status: 200, requestID: id) }
+        let emptyZotero = try JSONSerialization.data(withJSONObject: ["ok": false, "error": "NO_SELECTION"])
+        expect(.empty) { try ResearchZoteroSelection.decode(emptyZotero, status: 422, requestID: id) }
+        let unverifiedZotero = try JSONSerialization.data(withJSONObject: ["ok": false, "error": "SELECTION_UNVERIFIED"])
+        expect(.zoteroUnverified) { try ResearchZoteroSelection.decode(unverifiedZotero, status: 422, requestID: id) }
+        let legacyZotero = try JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": [
+            "text": "old bridge", "title": "T", "requestId": id.uuidString]])
+        expect(.zoteroBridge) { try ResearchZoteroSelection.decode(legacyZotero, status: 200, requestID: id) }
+        let location = try JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": [
+            "text": "Exact source text", "title": "PDF fixture", "requestId": id.uuidString,
+            "capture": ["method": "pdf-canvas", "tabID": "native-fixture", "attachmentID": 1, "attachmentKey": "ABCD1234"],
+            "location": ["library": "groups/42", "attachmentKey": "ABCD1234", "pageIndex": 3, "pageLabel": "iv"]]])
+        let withPage = try ResearchZoteroSelection.decode(location, status: 200, requestID: id)
+        precondition(withPage.zoteroLocation?.url?.absoluteString == "zotero://open-pdf/groups/42/items/ABCD1234?page=4")
+        precondition(withPage.fields["url"] == nil && withPage.page == "iv")
+        // The opt-in path is local only and belongs to the exact same reader attachment.
+        func samplePDF(_ filename: String, text: String) -> URL {
+            let url = folder.appendingPathComponent(filename)
+            var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let pdf = CGContext(url as CFURL, mediaBox: &box, nil)!
+            let font = CTFontCreateWithName("Helvetica" as CFString, 14, nil)
+            pdf.beginPDFPage(nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text,
+                attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]))
+            pdf.textPosition = CGPoint(x: 62, y: 711)
+            CTLineDraw(line, pdf)
+            pdf.endPDFPage()
+            pdf.closePDF()
+            return url
+        }
+        func packet(_ request: DSHPetCommandClient.SelectionRequest, _ file: URL, _ key: String,
+                    _ text: String, fault: String? = nil) throws -> ResearchMaterial {
+            let stamp = try ResearchFileReference.fileStamp(file)
+            let bytes = stamp.size + (fault == "version" ? 1 : 0)
+            let time = Int64(stamp.modifiedSeconds) * 1000 + Int64(stamp.modifiedNanos / 1_000_000)
+            let local: [String: Any] = ["attachmentID": 42, "attachmentKey": fault == "identity" ? "UNLINKED" : key,
+                "library": "library", "path": file.path, "bytes": bytes, "modifiedMs": time]
+            let live: [String: Any] = ["requestId": request.id.uuidString, "title": "Zotero fixture", "text": text,
+                "capture": ["method": "pdf-canvas", "tabID": "fixture-zotero", "attachmentID": 42, "attachmentKey": key],
+                "location": ["library": "library", "attachmentKey": key, "pageIndex": 0], "pdfFile": local]
+            return try ResearchZoteroSelection.decode(JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": live]),
+                                                       status: 200, requestID: request.id)
+        }
+        let firstText = "ZOTERO fixture alpha: The optical threshold is 8291 units."
+        let secondText = "ZOTERO fixture beta: The detector gain is 9326 units."
+        let fileA = samplePDF("zotero-first.pdf", text: firstText)
+        let fileB = samplePDF("zotero-second.pdf", text: secondText)
+        let stale = client.beginResearchSelectionCapture()!
+        let freshPDF = client.beginResearchSelectionCapture()!
+        let materialA = try packet(freshPDF, fileA, "ZOTO0001", firstText)
+        client.finishResearchSelectionCapture(stale, result: .success(try packet(stale, fileB, "ZOTO0002", secondText)))
+        precondition(client.fixedMaterial == nil)
+        precondition(materialA.zoteroPDF?.localURL == fileA && !materialA.fields.values.contains(fileA.path))
+        client.finishResearchSelectionCapture(freshPDF, result: .success(materialA))
+        try await wait { !client.loadingResearchFile && client.fixedMaterial?.pdfIndex != nil }
+        let existingIndex = client.fixedMaterial!.pdfIndex
+        let repeatPDF = client.beginResearchSelectionCapture()!
+        client.finishResearchSelectionCapture(repeatPDF, result: .success(try packet(repeatPDF, fileA, "ZOTO0001", firstText)))
+        precondition(!client.loadingResearchFile && client.fixedMaterial?.pdfIndex === existingIndex)
+        client.draft = "结合会话文件解释选区，核对文件第 1 页。"
+        precondition(client.researchMaterialSummary(.ask).contains("完整选区和当前 PDF"))
+        let combinedPDF = try client.availableResearchSelection!.addingBackground(
+            client.fixedMaterial!, question: "核对 PDF 文件第 1 页。")
+        precondition(combinedPDF.backgroundFile == client.fixedMaterial?.fileReference
+            && combinedPDF.text.contains(firstText) && !combinedPDF.text.contains(secondText))
+        client.draft = ""
+        let nextPDF = client.beginResearchSelectionCapture()!
+        let materialB = try packet(nextPDF, fileB, "ZOTO0002", secondText)
+        client.finishResearchSelectionCapture(nextPDF, result: .success(materialB))
+        try await wait { !client.loadingResearchFile && client.fixedMaterial?.title == fileB.lastPathComponent }
+        precondition(client.availableResearchSelection?.text == secondText)
+        // A valid new attachment identity with stale bytes must never pair its
+        // selection with the preceding paper, including after a restart.
+        let damaged = client.beginResearchSelectionCapture()!
+        let oldIndex = client.fixedMaterial?.pdfIndex
+        client.finishResearchSelectionCapture(damaged, result: .success(
+            try packet(damaged, fileA, "ZOTO0001", firstText, fault: "version")))
+        try await wait { !client.loadingResearchFile }
+        precondition(client.fixedMaterial?.pdfIndex === oldIndex && client.appMaterial?.text == secondText)
+        precondition(client.hasSelectionFailure && client.availableResearchSelection == nil)
+        let cancelledSwitch = client.beginResearchSelectionCapture()!
+        client.finishResearchSelectionCapture(cancelledSwitch, result: .success(try packet(cancelledSwitch, fileA, "ZOTO0001", firstText)))
+        client.stopPDFWork()
+        precondition(client.fixedMaterial?.pdfIndex === oldIndex && client.appMaterial?.text == secondText)
+        precondition(client.hasSelectionFailure && client.availableResearchSelection == nil)
+        let mismatched = client.beginResearchSelectionCapture()!
+        let incorrect = try packet(mismatched, fileA, "ZOTO0001", firstText, fault: "identity")
+        precondition(incorrect.zoteroPDF == nil && incorrect.zoteroLocation?.attachmentKey == "ZOTO0001")
+        client.finishResearchSelectionCapture(mismatched, result: .success(incorrect))
+        precondition(!client.hasAssociatedFile && client.availableResearchSelection?.text == firstText)
+        let obsolete = client.beginResearchSelectionCapture()!
+        client.finishResearchSelectionCapture(obsolete, result: .success(try packet(obsolete, fileB, "ZOTO0002", secondText, fault: "version")))
+        try await wait { !client.loadingResearchFile }
+        precondition(!client.hasAssociatedFile && client.availableResearchSelection?.text == secondText)
+        precondition(client.selectionError?.contains("文件版本已变化") == true)
+        client.removeResearchSelection()
+        print("Zotero auto attachment passed stale IDs, local-only path, index reuse, PDF switch, identity and file-version rejection.")
+    }
+
+    @MainActor static func isolatedRecovery(_ folder: URL) async throws {
+        let suite = "SelectionCheck." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ResearchProvenanceStore(root: folder.appendingPathComponent("references"))
+        defaults.set("workspace", forKey: "dsh-pet.command.workspaceID")
+        defaults.set("pending", forKey: "dsh-pet.command.pendingRequestID")
+        defaults.set("未确认的问题", forKey: "dsh-pet.command.pendingRequestText")
+        func reader() -> DSHPetCommandClient { DSHPetCommandClient(defaults: defaults, provenanceStore: store) }
+        let client = reader()
+        precondition(client.hasPendingSubmission && client.submissionStatus == .unconfirmed)
+        client.discardPendingSubmission()
+        precondition(!reader().hasPendingSubmission && reader().draft == "未确认的问题")
+        var attempts = 0
+        let result = try await DSHPetCommandClient.retryStartupRead { () throws -> String in
+            attempts += 1
+            if attempts == 1 { throw DSHPetCommandError.timedOut }
+            return "ready"
+        }
+        precondition(result == "ready" && attempts == 2)
+        for error in [DSHPetCommandError.malformed, .unavailable, .server(code: "denied", message: "denied"), .timedOut] {
+            attempts = 0
+            do {
+                try await DSHPetCommandClient.retryStartupRead { () throws -> Void in
+                    attempts += 1
+                    throw error
+                }
+                preconditionFailure("Failure was swallowed")
+            } catch DSHPetCommandError.timedOut { precondition(attempts == 2) }
+            catch { precondition(attempts == 1) }
+        }
+        try await checkZotero(client, folder: folder)
+        client.draft = "保留草稿"
+        let file = folder.appendingPathComponent("zotero-first.pdf")
+        client.loadFixedMaterial(file)
+        try await wait { !client.loadingResearchFile }
+        guard let index = client.fixedMaterial?.pdfIndex else { preconditionFailure("Missing index") }
+        let selection = try ResearchMaterial.selection("A α ∑", source: "Fixture", title: "Synthetic")
+        let first = client.beginResearchSelectionCapture()!
+        client.finishResearchSelectionCapture(first, result: .success(selection))
+        let corrupt = folder.appendingPathComponent("broken.pdf")
+        try Data("%PDF-1.4\n%%EOF".utf8).write(to: corrupt)
+        client.loadFixedMaterial(corrupt)
+        try await wait { !client.loadingResearchFile }
+        precondition(client.fixedMaterial?.pdfIndex === index && client.materialError != nil)
+        precondition(client.draft == "保留草稿" && client.availableResearchSelection?.text == selection.text)
+        client.applyWorkspaces([])
+        precondition(client.selectedWorkspaceID == "workspace" && !client.canSend)
+        precondition(client.fixedMaterial?.pdfIndex === index && client.availableResearchSelection == selection)
+        precondition(client.draft == "保留草稿")
+        let late = client.beginResearchSelectionCapture()!
+        client.loadFixedMaterial(folder.appendingPathComponent("zotero-second.pdf"))
+        client.finishResearchSelectionCapture(late, result: .success(try .selection("late", source: "Fixture", title: "B")))
+        try await wait { !client.loadingResearchFile }
+        precondition(client.availableResearchSelection == nil && client.appMaterial?.text == selection.text)
+        let restored = reader()
+        precondition(restored.availableResearchSelection == nil && restored.hasSelectionFailure)
+        restored.reusePreviousSelection()
+        precondition(restored.availableResearchSelection?.text == selection.text && reader().availableResearchSelection != nil)
+        let cancelled = restored.beginResearchSelectionCapture()!
+        restored.cancelResearchSelectionCapture()
+        restored.finishResearchSelectionCapture(cancelled, result: .success(selection))
+        precondition(reader().availableResearchSelection == nil)
+        print("PASS bounded startup retry, pending draft, damaged import, late capture, persisted exclusion and explicit reuse.")
+    }
+
     @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--isolated") {
+            try await isolatedRecovery(URL(fileURLWithPath: CommandLine.arguments[1]))
+            return
+        }
         try checkClipboardRestoration()
         try checkServicePasteboard()
         // Exercise the exact foreground gate used by the AppKit handoff. A
@@ -235,7 +416,7 @@ import ApplicationServices
         precondition(client.availableResearchSelection == nil && client.appMaterial == retained && client.hasSelectionFailure)
         client.submitResearch()
         precondition(client.lastError?.contains("本次未取得选区") == true && !client.hasPendingSubmission)
-        client.dismissResearchSelectionError()
+        client.reusePreviousSelection()
         precondition(client.availableResearchSelection == retained && client.clipboardCopyRevision == nil)
 
         let wpsText = "  WPS 原文 α\r\n保留边界。 "
@@ -319,25 +500,7 @@ import ApplicationServices
         } catch let failure as SelectionCaptureError {
             precondition(failure == .richTextUnavailable)
         }
-        let id = UUID()
-        let wrongZotero = try JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": ["text": "old", "title": "T", "requestId": UUID().uuidString]])
-        expect(.sourceChanged) { try ResearchZoteroSelection.decode(wrongZotero, status: 200, requestID: id) }
-        let cachedZotero = try JSONSerialization.data(withJSONObject: ["ok": true, "selection": ["text": "cache"], "fulltext": ["text": "whole document"]])
-        expect(.zoteroBridge) { try ResearchZoteroSelection.decode(cachedZotero, status: 200, requestID: id) }
-        let emptyZotero = try JSONSerialization.data(withJSONObject: ["ok": false, "error": "NO_SELECTION"])
-        expect(.empty) { try ResearchZoteroSelection.decode(emptyZotero, status: 422, requestID: id) }
-        let unverifiedZotero = try JSONSerialization.data(withJSONObject: ["ok": false, "error": "SELECTION_UNVERIFIED"])
-        expect(.zoteroUnverified) { try ResearchZoteroSelection.decode(unverifiedZotero, status: 422, requestID: id) }
-        let legacyZotero = try JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": [
-            "text": "old bridge", "title": "T", "requestId": id.uuidString]])
-        expect(.zoteroBridge) { try ResearchZoteroSelection.decode(legacyZotero, status: 200, requestID: id) }
-        let location = try JSONSerialization.data(withJSONObject: ["ok": true, "liveSelection": [
-            "text": "Exact source text", "title": "PDF fixture", "requestId": id.uuidString,
-            "capture": ["method": "pdf-canvas", "tabID": "native-fixture", "attachmentID": 1, "attachmentKey": "ABCD1234"],
-            "location": ["library": "groups/42", "attachmentKey": "ABCD1234", "pageIndex": 3, "pageLabel": "iv"]]])
-        let withPage = try ResearchZoteroSelection.decode(location, status: 200, requestID: id)
-        precondition(withPage.zoteroLocation?.url?.absoluteString == "zotero://open-pdf/groups/42/items/ABCD1234?page=4")
-        precondition(withPage.fields["url"] == nil && withPage.page == "iv")
+        try await checkZotero(client, folder: folder)
         let exactPDF = URL(string: "https://example.org/paper.pdf?edition=2#page=7")!
         precondition(ResearchBrowserNavigation.isExactPage(exactPDF.absoluteString, exactPDF))
         precondition(!ResearchBrowserNavigation.isExactPage("https://example.org/paper.pdf?edition=2#page=8", exactPDF))
@@ -412,8 +575,7 @@ import ApplicationServices
         client.draft = "只用选区，指出这句话的主语。"
         client.submitResearch()
         try await wait {
-            if case .failed = client.submissionStatus { return client.hasPendingSubmission }
-            return false
+            client.submissionStatus == .unconfirmed && client.hasPendingSubmission
         }
         let restored = DSHPetCommandClient(defaults: defaults, provenanceStore: .init(root: folder.appendingPathComponent("references")))
         precondition(restored.submissionStatus == .unconfirmed && restored.hasPendingSubmission && restored.targetSwitchBlocked)

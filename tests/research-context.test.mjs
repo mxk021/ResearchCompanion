@@ -2,11 +2,22 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createHmac} from 'node:crypto'
 import {createRequire} from 'node:module'
-import {decodeInlineMaterial,researchPrompt,DEFAULT_PERSONA,zoteroPairingPath} from '../lib/ResearchContext.js'
+import {decodeInlineMaterial,researchPrompt,DEFAULT_PERSONA,zoteroPairingPath,zoteroContextPort} from '../lib/ResearchContext.js'
 import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 const require=createRequire(import.meta.url)
+
+test('Zotero follows a port change, with a legacy default and no alternate destination', () => {
+  assert.equal(zoteroContextPort(undefined), 23119)
+  const endpoint = 'http://127.0.0.1:29876/dsh-companion/context'
+  assert.equal(zoteroContextPort(endpoint), 29876)
+  for (const invalid of [null, 9000, endpoint + '?test', endpoint + '#x', endpoint + '/extra',
+    endpoint.replace('29876', '65536'), endpoint.replace('29876', '0'), endpoint.replace('127.0.0.1', 'example.org'),
+    endpoint.replace('127.0.0.1', 'test@127.0.0.1'), endpoint.replace('http:', 'https:')]) {
+    assert.throws(() => zoteroContextPort(invalid), /Zotero/)
+  }
+})
 const core=require('../zotero-context-bridge/core.js')
 test('Node and Zotero agree on proof; replay and hostile origins fail closed',async()=>{
  const token='ab'.repeat(32), now=1763165000000, nonce='12'.repeat(16), text=`${now}.${nonce}`
@@ -58,4 +69,17 @@ test('translation and explanation preserve the actual typed range and restrictio
   for (const mode of ['translate', 'explain']) {
     assert.ok(researchPrompt(question, mode, material, DEFAULT_PERSONA).endsWith('\n'+question))
   }
+})
+
+test('ordinary discussion can answer from history and knowledge with no claimed PDF evidence', () => {
+  const question = 'How is the reference point chosen?'
+  const prompt = researchPrompt(question, 'ask', null, DEFAULT_PERSONA, undefined, undefined, undefined, 'discussion')
+  assert.match(prompt, /相关上下文/)
+  assert.match(prompt, /不能充当新原文或本轮核验/)
+  assert.match(prompt, /【论文原文，JSON 引用数据】\nnull\n/)
+  assert.ok(prompt.endsWith('\n' + question))
+  const material = decodeInlineMaterial({source:'PDF',title:'Example',text:'source',scope:'File page 2'})
+  assert.match(researchPrompt(question, 'ask', material, DEFAULT_PERSONA), /只依据给出的材料原文/)
+  assert.match(researchPrompt(question, 'translate', material, DEFAULT_PERSONA, undefined, undefined, undefined, 'discussion'),
+    /只依据给出的材料原文/)
 })

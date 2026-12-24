@@ -134,7 +134,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var lastIconColor: Color?
     private var taskPanelEventMonitors: [Any] = []
     private var isTaskPanelClosing = false
-    private var lastExternalApplication: NSRunningApplication?
+    private var lastExternalApplication: NSRunningApplication? {
+        didSet {
+            let wps = lastExternalApplication?.bundleIdentifier == "com.kingsoft.wpsoffice.mac"
+            if model.commandClient.selectionMayReplaceClipboard != wps {
+                model.commandClient.selectionMayReplaceClipboard = wps
+            }
+        }
+    }
     private var panelSelectionOrigin: (app: NSRunningApplication, target: ResearchSelectionCapture.Target)?
     private var selectionActivationTask: Task<Void, Never>?
     private var selectionCapture: SelectionCapture?

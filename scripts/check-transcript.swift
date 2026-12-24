@@ -345,20 +345,23 @@ private struct TranscriptCheck {
             const openButton = row => row.querySelector('.answer-direct-source');
             const matches = document.querySelector('#messages');
             const existing = matches.querySelector('article');
-            const hiddenWithoutCapture = openButton(existing).hidden;
-            window.ResearchTranscript.update({ session: 'notes', jump: 3, order: ['quoted', 'shortcut', 'live-source', 'source-without-link'],
+            const hiddenWithoutCapture = openButton(existing).hidden && existing.querySelector('.answer-source').textContent === '未记录来源';
+            window.ResearchTranscript.update({ session: 'notes', jump: 3, order: ['quoted', 'shortcut', 'live-source', 'source-without-link', 'ocr-source'],
               rows: [{ id: 'shortcut', role: 'assistant', text: '[模型网址](https://example.invalid/model)', original: '',
                        sourceObjects: '式 (5) · Fig. 1', sourceTitle: '实际合成科研材料的完整而且很长的校准标题'.repeat(5), sourcePage: 'PDF 文件第 8 页', sourceDisplay: '式 (5) · Fig. 1 · 材料甲 · PDF 文件第 8 页', sourceDetails: '材料甲 · PDF 文件第 8 页 · 阅读器页标签 iv',
                        sourceWarning: '图注边界未能核实，已取得的摘录可能不完整。请打开原页核对。', canOpenSource: true },
                      { id: 'live-source', role: 'assistant', text: '未完成', original: '', streaming: true,
                        sourceDisplay: '未完成材料', canOpenSource: true },
                      { id: 'source-without-link', role: 'assistant', text: '旧网页仅有摘录', original: '',
-                       sourceDisplay: '网页乙 <记录>', sourceDetails: '网页乙 <记录>', canOpenSource: false }],
+                       sourceDisplay: '网页乙 <记录>', sourceDetails: '网页乙 <记录>', canOpenSource: false },
+                     { id: 'ocr-source', role: 'assistant', text: '识别文字', original: '', sourceDisplay: '扫描文件',
+                       sourceWarning: '本轮摘录含 OCR 识别文字，引用前请对照原页。', sourceWarningLabel: 'OCR 摘录待核对', canOpenSource: true }],
               busy: '' });
             const ready = matches.children[1];
             const directVisible = !openButton(ready).hidden && !ready.querySelector('.answer-source').hidden;
             const partialCaptionVisible = ready.querySelector('.answer-source').textContent === '证据待核对' &&
-              ready.querySelector('.answer-source').title.includes('可能不完整');
+              ready.querySelector('.answer-source').title.includes('可能不完整') &&
+              ready.querySelector('.answer-source').title.includes('阅读器页标签 iv');
             const hiddenDuringStream = openButton(matches.children[2]).hidden;
             const showsLabels = openButton(ready).getAttribute('aria-label').includes('PDF 文件第 8 页') &&
               openButton(ready).querySelector('.source-open-label').textContent.startsWith('打开原文') &&
@@ -368,14 +371,18 @@ private struct TranscriptCheck {
             const old = matches.children[3];
             const noFabricatedLink = openButton(old).hidden &&
               old.querySelector('.source-objects').hidden &&
-              old.querySelector('.answer-source').textContent === '查看来源 · 网页乙 <记录>';
+              old.querySelector('.answer-source').textContent === '材料详情 · 无可用定位 · 网页乙 <记录>';
+            const ocr = matches.children[4];
+            const ocrHasSourceAndCaution = !openButton(ocr).hidden &&
+              ocr.querySelector('.answer-source').textContent === 'OCR 摘录待核对';
             openButton(ready).click();
             await new Promise(resolve => requestAnimationFrame(resolve));
-            return { hiddenWithoutCapture, directVisible, partialCaptionVisible, hiddenDuringStream, showsLabels, noFabricatedLink };
+            return { hiddenWithoutCapture, directVisible, partialCaptionVisible, hiddenDuringStream, showsLabels, noFabricatedLink, ocrHasSourceAndCaution };
             """) as? [String: Bool]
         try check(direct?["hiddenWithoutCapture"] == true && direct?["directVisible"] == true && direct?["partialCaptionVisible"] == true &&
                   direct?["hiddenDuringStream"] == true && direct?["showsLabels"] == true &&
-                  direct?["noFabricatedLink"] == true && bridge.directSource == ["directSourceID": "shortcut", "session": "notes"],
+                  direct?["noFabricatedLink"] == true && direct?["ocrHasSourceAndCaution"] == true &&
+                  bridge.directSource == ["directSourceID": "shortcut", "session": "notes"],
                   "Direct jump must send just the completed answer IDs, leave the source sheet, and hide without provenance")
         print("WebKit: direct source targets the settled answer by ID without passing an arbitrary URL")
 

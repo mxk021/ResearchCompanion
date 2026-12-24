@@ -3,6 +3,7 @@ import PDFKit
 
 struct ResearchAnswerSource {
     private static let captionNotice = "图注边界未能核实，已取得的摘录可能不完整。请打开原页核对。"
+    private static let ocrNotice = "本轮摘录含 OCR 识别文字，引用前请对照原页。"
 
     let session: String
     let answer: ResearchChatMessage
@@ -83,6 +84,34 @@ struct ResearchAnswerSource {
         return .locatedFile(file, positions: local?.backgroundPositions, pages: local?.backgroundPages)
     }
 
+    /// Describe the original turn. A valid locator or a model response alone
+    /// says nothing about coverage of the requested content.
+    var coverageLabel: String {
+        guard material != nil else { return answer.reply == nil ? "未记录来源" : "无原文依据 · 可能含模型推断" }
+        guard let local else { return "原文未核验" }
+        if local.hasOCRExcerpt == true { return "OCR 摘录待核对" }
+        let checks = local.evidenceChecks ?? []
+        let hasLocation = checks.contains { $0.kind == .location && $0.status == .verified }
+        let hasExcerpt = local.hasLocatedExcerpt == true && hasLocation
+        if local.hasPartialCaption == true || checks.contains(where: { $0.hasGap }) {
+            return hasExcerpt ? "原文部分核验" : "证据待核对"
+        }
+        if checks.contains(where: { $0.userAcceptedOrder == true }) { return "阅读顺序由用户确认" }
+        guard hasExcerpt else { return "原文未核验" }
+        if checks.contains(where: { $0.kind == .continuousRange }) { return "已定位原文范围" }
+        if checks.contains(where: { $0.kind == .target }) &&
+            checks.contains(where: { $0.kind == .content || $0.kind == .caption }) {
+            return "目标材料已核对"
+        }
+        return "仅核对摘录页位"
+    }
+
+    static let explanation = "核验仅针对本轮材料。回答含模型分析或推断，引用前请核对原页。"
+    private var evidenceExplanation: String {
+        guard local?.evidenceChecks?.contains(where: { $0.kind == .continuousRange }) == true else { return Self.explanation }
+        return "范围定位不保证逐字一致，PDF 文字层可能遗漏特殊字形。回答含模型分析或推断，引用前请核对原页。"
+    }
+
     var sourcePresentation: ResearchSourcePresentation? {
         guard let material else { return nil }
         let title = material.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -115,30 +144,43 @@ struct ResearchAnswerSource {
         let display = [object, name, page].compactMap { $0 }.joined(separator: " · ")
         let website: String?
         if case .webpage(let link) = target, link.host != name { website = link.host } else { website = nil }
-        let warning = evidenceWarning
-        let details = [display, readerLabel, website, target?.help, warning].compactMap { $0 }.joined(separator: " · ")
+        let warning = evidenceWarning(from: local)
+        let details = [display, readerLabel, website, target?.help, coverageLabel, warning?.text, evidenceExplanation].compactMap { $0 }.joined(separator: " · ")
         return ResearchSourcePresentation(title: name, page: page, objects: object,
-                                          display: display, details: details, warning: warning, canOpen: target != nil)
+                                          display: display, details: details, warning: warning?.text,
+                                          warningLabel: warning?.label, canOpen: target != nil)
     }
 
-    private var evidenceWarning: String? {
-        if let gaps = local?.evidenceChecks?.filter({ $0.status != .verified }), !gaps.isEmpty {
-            return "未完整核验 " + gaps.map(\.target).joined(separator: "、")
+    private func evidenceWarning(from reference: ResearchProvenanceStore.LocalReference?) -> (label: String, text: String)? {
+        var reasons: [String] = []
+        if let gaps = reference?.evidenceChecks?.filter({ $0.hasGap }), !gaps.isEmpty {
+            reasons.append("未完整核验 " + gaps.map(\.target).joined(separator: "、") + "。")
         }
-        return local?.hasPartialCaption == true ? Self.captionNotice : nil
+        if reference?.hasPartialCaption == true { reasons.append(Self.captionNotice) }
+        let incomplete = !reasons.isEmpty
+        // New snapshots keep a flag in the header. On opening older snapshots,
+        // check the recorded excerpt when the action has loaded the positions.
+        if reference?.hasOCRExcerpt == true || reference?.verifiedExcerpts?.contains(where: { excerpt in
+            excerpt.ocr == true && material.flatMap { excerpt.text(in: $0.text) } != nil
+        }) == true {
+            reasons.append(Self.ocrNotice)
+        }
+        guard !reasons.isEmpty else { return nil }
+        return (incomplete ? "证据待核对" : "OCR 摘录待核对", reasons.joined(separator: " "))
     }
 
     var descriptionLines: [String] {
         guard let material else { return ["此回答没有已记录的材料。旧会话可能缺少来源信息。"] }
         let physicalPage = zoteroPhysicalPage.map { "PDF 第 \($0) 页（文件位置）" }
         let lines: [String?] = [
+            coverageLabel, evidenceExplanation,
             webURL?.absoluteString ?? zoteroURL?.absoluteString ?? local?.file?.originalPath ?? material.source,
             material.scope,
             physicalPage,
             zoteroPageLabel.map { "页面标签 \($0)" },
             local?.pdfPages.map { "PDF 文件摘录页 " + $0 },
             local?.objectLabels.map { "主要目标 " + $0.joined(separator: "、") },
-            evidenceWarning,
+            evidenceWarning(from: local?.hasOCRExcerpt == nil ? completeSnapshot : local)?.text,
             local?.imageFingerprints.map { "本轮附带 \($0.count) 处原页裁图" },
             local?.backgroundFile.map { "辅助依据 " + $0.originalPath },
             local?.backgroundPages.map { "辅助依据文件页 " + $0 },
@@ -177,10 +219,14 @@ struct ResearchAnswerSource {
             quotations.contains { $0.record.kind == .caption && $0.record.partial == true }
         }
 
+        var recordedOCR = false
+        var hasOCRExcerpt: Bool { recordedOCR || quotations.contains { $0.record.ocr == true } }
+
         var exportWarning: String? {
             if hasMaterial && quotations.isEmpty { return "此回答没有可核验的文字摘录。" }
             if hasPartialCaption { return "图注可能不完整。" }
             if incompleteEvidence { return "本轮材料仍有未核验的证据。" }
+            if hasOCRExcerpt { return ResearchAnswerSource.ocrNotice }
             return nil
         }
     }
@@ -195,7 +241,8 @@ struct ResearchAnswerSource {
         } ?? []
         return NoteContents(question: question, hasMaterial: material != nil,
                             imageCount: local?.imageFingerprints?.count ?? 0, quotations: quotations,
-                            incompleteEvidence: local?.evidenceChecks?.contains { $0.status != .verified } == true)
+                            incompleteEvidence: local?.evidenceChecks?.contains { $0.hasGap } == true,
+                            recordedOCR: local?.hasOCRExcerpt == true)
     }
 
     func markdown(interpretation: String, supplement: String, savedAt: Date,
@@ -215,7 +262,8 @@ struct ResearchAnswerSource {
             sections.append("## 问题与上下文\n\n" + questionLines.joined(separator: "\n\n"))
         }
         sections.append("## AI 解释\n\n" + interpretation)
-        var details: [String] = []
+        let coverage = contents.hasMaterial && contents.quotations.isEmpty ? "无可核验的原文摘录" : coverageLabel
+        var details = [coverage + "。 " + evidenceExplanation]
         if material != nil {
             let sourceTitle = noteSourceTitle.map(Self.markdownMetadata) ?? "材料"
             details.append("材料：\(sourceTitle)")
@@ -229,10 +277,14 @@ struct ResearchAnswerSource {
             }
             if let doi = ResearchVerifiedExcerpt.doi(from: webURL) { details.append("DOI：\(doi)") }
             if contents.hasPartialCaption { details.append(Self.captionNotice) }
-            if let gaps = local?.evidenceChecks?.filter({ $0.status != .verified }), !gaps.isEmpty {
+            if let gaps = local?.evidenceChecks?.filter({ $0.hasGap }), !gaps.isEmpty {
                 let labels = gaps.compactMap { Self.noteMetadata($0.target) }.map(Self.markdownMetadata)
                 if !labels.isEmpty { details.append("未完整核验的证据：" + labels.joined(separator: "、")) }
             }
+            if local?.evidenceChecks?.contains(where: { $0.userAcceptedOrder == true }) == true {
+                details.append("阅读顺序由用户对照原页确认，未自动核实顺序。")
+            }
+            if contents.hasOCRExcerpt { details.append(Self.ocrNotice) }
             if contents.imageCount > 0 {
                 details.append("此轮关联 \(contents.imageCount) 处原页裁图，Markdown 仅导出文字。原页可在会话的来源中打开。")
             }
@@ -264,6 +316,7 @@ struct ResearchSourcePresentation {
     let display: String
     let details: String
     let warning: String?
+    let warningLabel: String?
     let canOpen: Bool
 }
 

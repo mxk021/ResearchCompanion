@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from 'node:fs/promises'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 
 assert.ok(process.versions.electron, 'Run with the DSH Desktop Electron runtime in Node mode.')
 assert.ok(process.argv[2], 'Supply a bridge .tgz, optionally followed by the packaged Research Companion executable.')
@@ -36,23 +36,51 @@ const env = { HOME: home, CFFIXED_USER_HOME: home, TMPDIR: testDir, DSH_HOME: ds
 const cli = join(resources, 'runtime/cli/bin/dsh')
 let host
 async function assertSetup(expected) {
-  if (setupCheck) await execute(resolve(setupCheck), [home, resolve(dirname(nativeApp), '../..'), basename(tgz), expected], {env})
+  if (!setupCheck) return
+  const desktop = process.env.RC_TEST_DESKTOP_APP
+  const checkEnv = desktop ? { ...env, RC_TEST_DESKTOP_APP: desktop } : env
+  await execute(resolve(setupCheck), [home, resolve(dirname(nativeApp), '../..'), basename(tgz), expected], { env: checkEnv })
 }
-async function start(workspaceOverride) {
+async function start({ workspaceOverride, expectBridge = true } = {}) {
   const child = fork(join(installation, 'dsh-desktop-host/lib/index.js'),
     [packages, profile, join(resources, 'runtime/primary-runtime')],
     { execArgv: ['--expose-internals'], cwd: profile,
       env: workspaceOverride ? { ...env, DSH_RESEARCH_WORKSPACE: workspaceOverride } : env, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
   host = child
+  let ready = false
+  let startupFailed = false
+  let desktopCredential
+  let desktopOrigin
+  child.on('message', message => {
+    if (message?.type === 'starting' && !desktopCredential) {
+      // DSH 0.3 sends this request before loading the Desktop profile. Only
+      // the child forked by this fixture receives an ephemeral credential.
+      desktopCredential = randomBytes(32).toString('base64url')
+      child.send({ type: 'desktop-auth', secret: desktopCredential }, error => {
+        if (error) startupFailed = true
+      })
+    } else if (message?.type === 'ready') {
+      ready = true
+      desktopOrigin = message.url
+    } else if (message?.type === 'fatal') {
+      startupFailed = true
+    }
+  })
   for (let i = 0; i < 160; i++) {
-    if (child.exitCode !== null || child.signalCode) throw new Error('Stock desktop Host exited before the bridge was ready.')
+    if (startupFailed || child.exitCode !== null || child.signalCode) {
+      throw new Error('Stock desktop Host did not complete startup.')
+    }
     for (const file of await readdir(instanceDir).catch(() => [])) {
       if (file.endsWith('.json')) {
         const path = join(instanceDir, file)
         const manifest = JSON.parse(await readFile(path, 'utf8'))
-        if (manifest.pid === child.pid) return { manifest, path }
+        if (manifest.pid === child.pid) {
+          assert.ok(expectBridge, 'The disabled bridge published an instance descriptor.')
+          if (!desktopCredential || ready) return { manifest, path, desktopCredential, desktopOrigin }
+        }
       }
     }
+    if (!expectBridge && ready) return
     await delay(125)
   }
   throw new Error('Stock desktop Host did not publish its instance descriptor within 20 seconds.')
@@ -77,6 +105,41 @@ async function request(manifest, action, fields = {}) {
     return reply
   } finally { socket.destroy() }
 }
+async function checkDesktopSessionOpen(instance, scope) {
+  if (!instance.desktopCredential) return
+  const origin = new URL(instance.desktopOrigin)
+  assert.equal(origin.protocol, 'http:')
+  assert.equal(origin.hostname, '127.0.0.1')
+  const statusURL = new URL('/api/dsh-pet/status', origin)
+  const unauthenticated = await fetch(statusURL)
+  assert.ok([401, 403].includes(unauthenticated.status))
+  const headers = { cookie: 'dsh-desktop-session=' + instance.desktopCredential }
+  const status = await fetch(statusURL, { headers })
+  assert.equal(status.status, 200, 'The authenticated Desktop could not read bridge status.')
+  assert.equal((await status.json()).enabled, true)
+  const [opened] = await Promise.all([
+    request(instance.manifest, 'openSession', scope),
+    (async () => {
+      let pending
+      for (let i = 0; i < 35 && !pending; i++) {
+        const response = await fetch(new URL('/api/dsh-pet/session-open/pending', origin), { headers })
+        assert.equal(response.status, 200)
+        pending = (await response.json()).request
+        if (!pending) await delay(60)
+      }
+      assert.equal(pending?.sessionId, scope.sessionId)
+      assert.equal(pending.workspaceId, scope.workspaceId)
+      const ack = await fetch(new URL('/api/dsh-pet/session-open/ack', origin), {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ requestId: pending.requestId }),
+      })
+      assert.equal(ack.status, 200)
+    })(),
+  ])
+  assert.equal(opened.accepted, true)
+  console.log('Stock Desktop HTTP rejects unauthenticated status and accepts authenticated session-open receipts.')
+}
 async function stop() {
   if (!host || host.exitCode !== null || host.signalCode) return
   const current = host
@@ -94,7 +157,8 @@ try {
   await assert.rejects(execute(cli, ['plugin', '--profile', 'desktop', 'add', '--offline', '--ignore-scripts', 'file:' + tgz], { env }),
     error => /initialize its profile/.test(error.stderr))
   // Use the installation's actual profile initializer and default Desktop bundle list.
-  require(join(installation, 'dsh-app-boot/lib/index.js')).initProfile(profile,
+  const appBoot = require(join(installation, 'dsh-app-boot/lib/index.js'))
+  appBoot.initProfile(profile,
     require(join(installation, 'dsh-official-bundles/lib/index.js')).PROFILE_TEMPLATES.web.bundles)
   await assertSetup('absent')
   const store = join(dsh, 'local-plugins/ResearchCompanion')
@@ -106,6 +170,8 @@ try {
     const localPackage = join(directory,basename(source))
     await copyFile(source,localPackage)
     await execute(cli, ['plugin','--profile','desktop','add','--offline','--ignore-scripts','file:' + localPackage], {env})
+    const installed = JSON.parse(await readFile(join(profile, 'package.json')))
+    assert.ok(installed.dependencies['dsh-research-companion'].includes(digest), 'Profile still selects another archive')
   }
   const previous = process.env.RC_TEST_UPGRADE_FROM
   await installPackage(previous ?? tgz)
@@ -141,13 +207,50 @@ try {
   const persisted = (await request(reopened.manifest, 'workspaces')).workspaces
   assert.equal(persisted[0].id, workspaceId)
   assert.deepEqual(persisted[0].sessionIds, [sessionId])
+  const conversation = await request(reopened.manifest, 'conversation', { workspaceId, sessionId })
+  assert.ok(Array.isArray(conversation.messages))
+  assert.equal(conversation.running, false)
+  const history = await request(reopened.manifest, 'researchHistory', {
+    workspaceId, historyStatus: 'all', historyOffset: 0, historyTitle: 'Synthetic optics',
+  })
+  assert.ok(history.matches.some(row => row.sessionId === sessionId && row.title === 'Synthetic optics'))
+  await checkDesktopSessionOpen(reopened, { workspaceId, sessionId })
   if (nativeApp) {
     const result = await execute(nativeApp, ['--check-bridge', reopened.path], { env, timeout: 16000 })
     assert.equal(JSON.parse(result.stdout).ok, true)
   }
   await stop()
+  // Exercise a locally rebuilt bridge with the same version, in both directions.
+  // Both archives must be accepted by the unmodified host.
+  const rollback = process.env.RC_TEST_ROLLBACK_TO
+  if (rollback) {
+    for (const archive of [rollback, tgz]) {
+      await installPackage(archive)
+      const current = await start()
+      const restored = (await request(current.manifest, 'workspaces')).workspaces
+      assert.equal(restored[0].id, workspaceId)
+      assert.deepEqual(restored[0].sessionIds, [sessionId])
+      await stop()
+    }
+    await assertSetup('selected')
+    console.log('Offline bridge rollback and reinstallation preserved the synthetic session.')
+  }
+  if (typeof appBoot.readProfileManifest === 'function' && typeof appBoot.writeProfileBundles === 'function') {
+    // Change the official bundle selection in this disposable profile only.
+    const manifest = appBoot.readProfileManifest('dsh', profile)
+    const bundles = manifest.dsh.profile.bundles
+    const inactive = appBoot.writeProfileBundles(profile, manifest, bundles.filter(name => name !== 'dsh-research-companion'))
+    await assertSetup('disabled')
+    await start({ expectBridge: false })
+    await stop()
+    appBoot.writeProfileBundles(profile, inactive, bundles)
+    const reenabled = await start()
+    assert.deepEqual((await request(reenabled.manifest, 'workspaces')).workspaces[0].sessionIds, [sessionId])
+    await stop()
+    console.log('The disabled bridge stays undiscoverable and the re-enabled bridge retains its session.')
+  }
   const legacy = join(home, 'Documents/Codex/ResearchCompanionWorkspace')
-  const older = await start(legacy)
+  const older = await start({ workspaceOverride: legacy })
   const previousWorkspace = (await request(older.manifest, 'workspaces')).workspaces[0]
   assert.equal(previousWorkspace.path, legacy)
   await stop()

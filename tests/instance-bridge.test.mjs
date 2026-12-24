@@ -182,7 +182,8 @@ async function capabilities(socket) {
   return next()
 }
 
-test('socket creation restores the caller umask and keeps 0600 permissions', async () => {
+test('socket creation restores the caller umask and keeps 0600 permissions',
+  async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-pet-umask-'))
   const socketPath = join(root, 'command.sock')
   const originalUmask = process.umask()
@@ -221,10 +222,11 @@ test('two instance bridges keep identities, sockets, and discovery manifests iso
     secondBridge.start()
     firstStatus.start()
     secondStatus.start()
-    const firstSocket = await waitForServer(first.commandSocketPath)
-    const secondSocket = await waitForServer(second.commandSocketPath)
     firstManifest.publish()
     secondManifest.publish()
+    const firstFields = JSON.parse(await readFile(firstManifest.path, 'utf8'))
+    const firstSocket = await waitForServer(first.commandSocketPath)
+    const secondSocket = await waitForServer(second.commandSocketPath)
 
     const firstCapabilities = await capabilities(firstSocket)
     const secondCapabilities = await capabilities(secondSocket)
@@ -232,7 +234,7 @@ test('two instance bridges keep identities, sockets, and discovery manifests iso
     assert.equal(secondCapabilities.instance.instanceId, second.instanceId)
     assert.equal(firstCapabilities.instance.commandSocketPath, first.commandSocketPath)
     assert.equal(secondCapabilities.instance.commandSocketPath, second.commandSocketPath)
-    assert.deepEqual(JSON.parse(await readFile(firstManifest.path, 'utf8')), first)
+    assert.deepEqual(firstFields, first)
     assert.equal((await stat(firstManifest.path)).mode & 0o777, 0o600)
 
     firstManifest.remove()
@@ -245,6 +247,9 @@ test('two instance bridges keep identities, sockets, and discovery manifests iso
     const stillAlive = await capabilities(secondSocket)
     assert.equal(stillAlive.instance.instanceId, second.instanceId)
   } finally {
+    firstBridge.stop()
+    firstStatus.stop()
+    firstManifest.remove()
     secondBridge.stop()
     secondStatus.stop()
     secondManifest.remove()
@@ -252,7 +257,8 @@ test('two instance bridges keep identities, sockets, and discovery manifests iso
   }
 })
 
-test('an active socket is never unlinked by a competing bridge stop', async () => {
+test('an active socket is never unlinked by a competing bridge stop',
+  async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-pet-existing-'))
   const socketPath = join(root, 'dsh-pet-command.sock')
   const first = new CommandBridge(handlers('existing-owner'), socketPath)
@@ -292,7 +298,8 @@ test('a stale socket is reclaimed after a refused probe', async () => {
   }
 })
 
-test('stop does not unlink a replacement socket with a different inode', async () => {
+test('stop does not unlink a replacement socket with a different inode',
+  async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-pet-replacement-'))
   const socketPath = join(root, 'dsh-pet-command.sock')
   const bridge = new CommandBridge(handlers('owner'), socketPath)

@@ -173,6 +173,8 @@ struct ResearchPDFObjectIndex {
         #"(?i)^\s*(?:where\b|其中|(?:in|for)\s*(?:eq\.?\s*)?[(（])"#)
     private static let variableName = try! NSRegularExpression(pattern:
         #"(?<![\p{Latin}\p{Greek}\d])[\p{Latin}\p{Greek}]\d*(?![\p{Latin}\p{Greek}\d])"#)
+    private static let notationStem = try! NSRegularExpression(pattern:
+        #"(?<![\p{L}\d])[\p{Lu}\p{Greek}](?![a-z]{2})"#)
     private static let definedVariable = try! NSRegularExpression(pattern:
         #"(?<![\p{Latin}\p{Greek}\d])([\p{Latin}\p{Greek}]\d*)[ \t]*(?:(?i:is|are|denotes?|represents?|stands? for)\b|表示|指的是|定义为)"#)
     private static let sectionStart = try! NSRegularExpression(pattern:
@@ -1933,7 +1935,7 @@ struct ResearchPDFObjectIndex {
          corrections: [(original: ResearchPDFSourcePosition, line: Line)]) {
         let requirements = request.symbolRequirements
         let requested = requirements.map(\.name)
-        guard object.id.kind == .equation, !requested.isEmpty,
+        guard object.id.kind == .equation, !requested.isEmpty || request.requestsUnnamedDefinitions,
               let page = graphicPages[object.page], let geometry = page.geometry,
               let anchor = object.primary.first, let column = anchor.position.column else { return ([], requested, [], []) }
         let initial = Self.lines(on: page, geometry: geometry)
@@ -1944,6 +1946,35 @@ struct ResearchPDFObjectIndex {
                 line.position.blockIndex.map { !page.blocks[$0].detachedCaption } == true &&
                 (object.physicalEquationLane?.contains(line.box) ??
                     (line.position.column == column || spanning && line.position.column == 0))
+        }
+        if requested.isEmpty {
+            // Prose introducing a sequence of displays may precede the first one.
+            // Overlapping glyphs locate context, never prove every variable was defined.
+            guard let glyphPage, let visual = object.visual else { return ([], [], [], []) }
+            let letters = Set(glyphPage.glyphs(in: visual.bounds).map(\.scalar).filter {
+                CharacterSet.uppercaseLetters.contains($0) || (0x03B1...0x03C9).contains($0.value)
+            })
+            guard !letters.isEmpty else { return ([], [], [], []) }
+            let nearby = initial.filter { line in
+                line.position.column == column && line.baseline > anchor.baseline &&
+                line.baseline - anchor.baseline < geometry.canvas.height * 0.25
+            }.sorted { $0.baseline > $1.baseline }
+            let boundary = nearby.lastIndex {
+                $0.kind == .heading || $0.kind == .caption || $0.kind == .table ||
+                ResearchPDFLayout.paragraphRole($0.text) != .ordinary
+            }
+            let prose = nearby.dropFirst(boundary.map { $0 + 1 } ?? 0).filter(isInLane)
+            let groups = Dictionary(grouping: prose, by: \.position.blockIndex)
+            for key in Set(prose.compactMap(\.position.blockIndex)).sorted(by: >) {
+                guard let rows = groups[key] else { continue }
+                let text = rows.map(\.text).joined(separator: " ")
+                guard text.utf16.count <= 1200, Self.matches(Self.definitionCue, text),
+                      Self.variables(in: text, pattern: Self.notationStem).contains(where: {
+                          $0.unicodeScalars.contains(where: letters.contains)
+                      }) else { continue }
+                return (rows, [], [], [])
+            }
+            return ([], [], [], [])
         }
         // A textual definition can be missing one visible symbol even when the
         // rest of its PDFKit line is reliable. Use the other engine's unchanged
@@ -2295,11 +2326,12 @@ extension ResearchPDFIndex {
                 guard length > 0, line.reliable else { continue }
                 let page = line.position.page
                 if let last = excerpts.last, last.kind == kind, last.page == page,
-                   NSMaxRange(last.range) == location - 1, last.partial == partial {
+                   NSMaxRange(last.range) == location - 1, last.partial == partial,
+                   (last.ocr == true) == line.position.ocr {
                     excerpts[excerpts.count - 1].range.length += length + 1
                 } else {
                     excerpts.append(.init(kind: kind, range: NSRange(location: location, length: length),
-                                          title: evidenceTitle, page: page, doi: doi, partial: partial))
+                                          title: evidenceTitle, page: page, doi: doi, ocr: line.position.ocr, partial: partial))
                 }
             }
         }
@@ -2313,9 +2345,9 @@ extension ResearchPDFIndex {
             timing?.mark(.objectLookupCompleted)
             resolvedObjects.append(object)
             verify(.target, id.label, .verified)
-            let requested = id.kind == .equation ? request.requestedSymbols : []
+            let needsDefinitions = id.kind == .equation && (!request.symbolRequirements.isEmpty || request.requestsUnnamedDefinitions)
             let glyphPage: ResearchPDFGlyphPage?
-            if !requested.isEmpty, let geometry = pages[object.page - 1].geometry {
+            if needsDefinitions, let geometry = pages[object.page - 1].geometry {
                 timing?.mark(.glyphStarted)
                 glyphPage = try ResearchPDFCropRenderer.glyphPage(fingerprint: reference.fingerprint,
                     pageIndex: object.page - 1, canvas: geometry.canvas, display: geometry.display) {
@@ -2413,7 +2445,10 @@ extension ResearchPDFIndex {
             let context = object.supporting.map { line in
                 definitions.corrections.first { $0.original == line.position }?.line ?? line
             }
-            for line in context + definitions.lines where (!captionOnly || id.kind != .figure) &&
+            let combined = context + definitions.lines
+            let ordered = request.requestsUnnamedDefinitions && !definitions.lines.isEmpty ?
+                combined.sorted { $0.baseline > $1.baseline } : combined
+            for line in ordered where (!captionOnly || id.kind != .figure) &&
                 !auxiliary.contains(line.position) && !primary.contains(line.position) {
                 supporting.append(line)
                 auxiliary.append(line.position)
@@ -2451,7 +2486,16 @@ extension ResearchPDFIndex {
                 append("图表原注：")
                 appendOriginal(caption, kind: .caption,
                                partial: !object.captionBoundaryVerified || object.captionEncodingUncertain)
-                if wantsGraphic && !object.labels.isEmpty { append("图内原文标签：\n" + object.labels.joined(separator: "\n")) }
+                if wantsGraphic && !object.labels.isEmpty {
+                    let labels = object.labels.filter {
+                        !$0.contains("\u{fffd}") && $0.range(of: #"^\s*\?+['′’]*\s*$"#, options: .regularExpression) == nil
+                    }
+                    if !labels.isEmpty { append("图内原文标签：\n" + labels.joined(separator: "\n")) }
+                    if labels.count != object.labels.count {
+                        verify(.content, id.label + " 图内标签转写", .ambiguous)
+                        append("部分图内标签的字符编码不明确，已略去可疑转写。请核对原图。")
+                    }
+                }
                 if !object.captionBoundaryVerified {
                     append("本机未能核实整段图注边界。")
                 }
@@ -2496,6 +2540,10 @@ extension ResearchPDFIndex {
                    glyphPage.containsSymbol(symbol.name, within: visual.bounds) {
                     verify(.content, id.label + " 中的原页字形 " + symbol.printed, .verified)
                 }
+            }
+            if id.kind == .equation && request.requestsUnnamedDefinitions {
+                verify(.definition, id.label + " 全部变量的定义", .ambiguous)
+                append("未能逐项确认全部变量的定义。请区分论文说明和推断。")
             }
             if definitionImage { append("另附原页变量定义裁图。") }
             if !supporting.isEmpty {
@@ -2554,7 +2602,7 @@ extension ResearchPDFIndex {
             }
             verify(.relationship, "目标之间的共同正文依据", recorded ? .verified : .missing)
         }
-        for target in request.objects where !ids.contains(target) {
+        for target in request.objects + request.untypedObjects where !ids.contains(target) {
             verify(.target, target.label, .missing)
             append("本轮未能核对明确要求的目标 \(target.label)。")
         }

@@ -325,7 +325,7 @@
   }
 
   const headerFields = ['role', 'streaming', 'sourceDisplay', 'sourceDetails', 'canOpenSource',
-    'sourceTitle', 'sourceObjects', 'sourcePage', 'sourceWarning'];
+    'coverage', 'sourceTitle', 'sourceObjects', 'sourcePage', 'sourceWarning', 'sourceWarningLabel'];
 
   function updateHeader(record, row) {
     const completedAnswer = row.role === 'assistant' && !row.streaming;
@@ -340,13 +340,16 @@
     record.pageLabel.textContent = row.sourcePage ? ' · ' + row.sourcePage : '';
     record.openSource.title = sourceDetails;
     record.openSource.setAttribute('aria-label', '打开原文 · ' + sourceDisplay);
-    const inspect = record.openSource.hidden && sourceDisplay ? '查看来源 · ' + sourceDisplay : '来源详情';
+    const inspect = !sourceDisplay ? (row.coverage || '未记录来源') : record.openSource.hidden ? '材料详情 · 无可用定位 · ' + sourceDisplay : '来源详情';
+    const label = row.coverage || (row.sourceWarning ? row.sourceWarningLabel || '证据待核对' : '');
     record.showSource.toggleAttribute('data-source-warning', Boolean(row.sourceWarning));
-    record.showSource.textContent = row.sourceWarning
-      ? (record.openSource.hidden ? '证据待核对 · ' + inspect : '证据待核对')
+    record.showSource.textContent = label && sourceDisplay
+      ? (record.openSource.hidden ? label + ' · ' + inspect : label)
       : inspect;
-    record.showSource.title = row.sourceWarning ||
-      (record.openSource.hidden ? sourceDetails || '查看已记录的材料信息' : '查看当时发送的原文摘录与来源信息');
+    const sourceHint = row.sourceWarning && !sourceDetails.includes(row.sourceWarning)
+      ? [sourceDetails, row.sourceWarning].filter(Boolean).join(' · ') : sourceDetails;
+    record.showSource.title = sourceHint || '本轮没有记录原文依据，回答可能包含模型推断。';
+    record.showSource.setAttribute('aria-label', '查看来源详情 · ' + record.showSource.textContent + '。' + record.showSource.title);
     placeCopy(record);
   }
 

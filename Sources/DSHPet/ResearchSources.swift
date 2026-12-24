@@ -56,6 +56,15 @@ struct ResearchPDFEvidenceCheck: Codable, Equatable, Sendable {
     let kind: Kind
     let target: String
     let status: Status
+
+    // Old readers still see the order as ambiguous. A human decision is
+    // independent of automatic verification and cannot fill missing evidence.
+    static let readingOrder = Self(kind: .content, target: "候选原文阅读顺序", status: .ambiguous)
+    var userAcceptedOrder: Bool? = nil
+    var hasGap: Bool {
+        status != .verified && !(userAcceptedOrder == true && status == .ambiguous &&
+            kind == Self.readingOrder.kind && target == Self.readingOrder.target)
+    }
 }
 
 /// One piece of the exact evidence sent. Page numbers are physical (one-based) and
@@ -151,7 +160,7 @@ struct ResearchFileReference: Codable, Equatable, Sendable {
             }
             return bytes
         }
-        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let hash = SHA256.hash(data: bytes).hexString
         let reference = Self(originalPath: url.path, bookmark: try? url.bookmarkData(options: .minimalBookmark), fingerprint: hash)
         return (reference, bytes)
     }
@@ -201,7 +210,7 @@ struct ResearchFileReference: Codable, Equatable, Sendable {
                 hash.update(data: bytes)
             }
             guard read == original.size else { throw VerificationError.unstable }
-            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+            return hash.finalize().hexString
         }
     }
 
@@ -235,7 +244,7 @@ struct ResearchFileReference: Codable, Equatable, Sendable {
     func verifiedPDFData(at url: URL) -> Data? {
         guard url.isFileURL, url.pathExtension.lowercased() == "pdf",
               let bytes = try? Data(contentsOf: url, options: .uncached),
-              SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == fingerprint else { return nil }
+              SHA256.hash(data: bytes).hexString == fingerprint else { return nil }
         return bytes
     }
 
@@ -266,13 +275,14 @@ struct ResearchFileReference: Codable, Equatable, Sendable {
 struct ResearchFileAttachment: Codable {
     let file: ResearchFileReference
     let recognizeScans: Bool
+    var zotero: ResearchZoteroPDF.Identity? = nil
 
     static func key(host: String, workspace: String, session: String?) -> String {
         // A distinct null slot represents an as-yet-unsent composition.
         let identity = [Optional(host), Optional(workspace), session].map { item in
             item.map { String($0.utf8.count) + ":" + $0 } ?? "-"
         }.joined()
-        return "research.attachedFile.v1." + SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "research.attachedFile.v1." + SHA256.hash(data: Data(identity.utf8)).hexString
     }
 }
 
@@ -432,6 +442,10 @@ struct ResearchProvenanceStore {
         var questionFingerprint: String? = nil
         var hasPartialCaption: Bool? = nil
         var evidenceChecks: [ResearchPDFEvidenceCheck]? = nil
+        var hasOCRExcerpt: Bool? = nil
+        // A header describes the evidence at submission. Legacy records cannot
+        // establish excerpt coverage from their page list alone.
+        var hasLocatedExcerpt: Bool? = nil
     }
 
     private struct Positions: Codable {
@@ -451,7 +465,7 @@ struct ResearchProvenanceStore {
     private let root: URL
 
     private func fingerprint(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data(text.utf8)).hexString
     }
 
     private func directory(for session: String) -> URL {
@@ -514,9 +528,18 @@ struct ResearchProvenanceStore {
         guard let url = try location(session: session, requestID: requestID, create: true) else { return }
         guard !FileManager.default.fileExists(atPath: url.path) else { return } // Retry keeps its original capture.
         let imageFingerprints = material.documentImages.map {
-            SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
+            SHA256.hash(data: $0).hexString
         }
         let partialCaption = excerpts?.contains { $0.kind == .caption && $0.partial == true } == true
+        let hasOCRExcerpt = excerpts?.contains { $0.ocr == true } == true ||
+            material.pdfPositions?.contains(where: \.ocr) == true ||
+            material.backgroundPositions?.contains(where: \.ocr) == true
+        let pages = Set((material.pdfPositions ?? []).map(\.page) + (material.backgroundPositions ?? []).map(\.page))
+        let located = excerpts?.isEmpty == false && excerpts?.count == material.verifiedExcerpts?.count &&
+            excerpts?.allSatisfy { excerpt in
+                guard let page = excerpt.page, page > 0, excerpt.kind != .selection else { return false }
+                return pages.contains(page)
+            } == true
         let reference = LocalReference(title: material.title, textFingerprint: fingerprint(material.text),
                                        file: material.fileReference, web: web, zotero: material.zoteroLocation, pdfPages: material.pdfPages,
                                        backgroundFile: material.backgroundFile, backgroundPages: material.backgroundPages,
@@ -525,7 +548,8 @@ struct ResearchProvenanceStore {
                                        sourceGroups: material.sourceGroups, verifiedExcerpts: excerpts,
                                        questionFingerprint: question.map { fingerprint($0.trimmingCharacters(in: .whitespacesAndNewlines)) },
                                        hasPartialCaption: partialCaption ? true : nil,
-                                       evidenceChecks: material.evidenceChecks)
+                                       evidenceChecks: material.evidenceChecks, hasOCRExcerpt: hasOCRExcerpt,
+                                       hasLocatedExcerpt: located)
         try write(reference, to: url)
     }
 
@@ -535,7 +559,7 @@ struct ResearchProvenanceStore {
             let locations = Positions(primary: reference.pdfPositions, background: reference.backgroundPositions,
                                       groups: reference.sourceGroups, verifiedExcerpts: reference.verifiedExcerpts)
             let data = try JSONEncoder().encode(locations)
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let digest = SHA256.hash(data: data).hexString
             let sidecar = url.deletingLastPathComponent().appendingPathComponent(digest + ".positions")
             try data.write(to: sidecar, options: [.atomic])
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sidecar.path)
@@ -563,13 +587,16 @@ struct ResearchProvenanceStore {
             if let info = try? sidecar.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
                info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= 16 * 1_048_576,
                let bytes = try? Data(contentsOf: sidecar),
-               SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest,
+               SHA256.hash(data: bytes).hexString == digest,
                let positions = try? JSONDecoder().decode(Positions.self, from: bytes) {
                 value.pdfPositions = positions.primary
                 value.backgroundPositions = positions.background
                 value.sourceGroups = positions.groups
                 value.verifiedExcerpts = positions.verifiedExcerpts
             }
+        }
+        if includePositions, value.positionDigest != nil, value.verifiedExcerpts == nil {
+            value.hasLocatedExcerpt = false
         }
         return value
     }

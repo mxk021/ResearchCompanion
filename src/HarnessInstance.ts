@@ -80,21 +80,9 @@ export function createHarnessInstanceDescriptor(context?: unknown): HarnessInsta
   ))
   const kind: HarnessInstanceKind = explicitKind
     ?? (profile === 'desktop' ? 'desktop' : profile === 'web' ? 'web' : 'unknown')
+
   const instanceId = randomUUID().replaceAll('-', '').slice(0, 12)
-  const uid = typeof process.getuid === 'function' ? process.getuid() : process.pid
-  const socketDir = join('/tmp', `dsh-pet-${uid}`)
-  mkdirSync(socketDir, { recursive: true, mode: 0o700 })
-  const directoryInfo = lstatSync(socketDir)
-  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || directoryInfo.uid !== uid) {
-    throw new Error('Refusing an unsafe research companion socket directory')
-  }
-  chmodSync(socketDir, 0o700)
-
-  const statusSocketPath = join(socketDir, `${instanceId}-s.sock`)
-  const commandSocketPath = join(socketDir, `${instanceId}-c.sock`)
-  assertSocketPath(statusSocketPath)
-  assertSocketPath(commandSocketPath)
-
+  const [statusSocketPath, commandSocketPath] = unixInstancePaths(instanceId)
   const webURL = safeLoopbackURL(
     process.env.DSH_PET_WEB_URL
       ?? process.env.DSH_WEB_URL
@@ -102,7 +90,7 @@ export function createHarnessInstanceDescriptor(context?: unknown): HarnessInsta
       ?? contextWebURL(hints),
   )
   const targetId = targetIdentity(profile, hints)
-  return {
+  const instance: HarnessInstanceDescriptor = {
     protocolVersion: INSTANCE_PROTOCOL_VERSION,
     instanceId,
     kind,
@@ -114,6 +102,23 @@ export function createHarnessInstanceDescriptor(context?: unknown): HarnessInsta
     statusSocketPath,
     commandSocketPath,
   }
+  return instance
+}
+
+function unixInstancePaths(instanceId: string): [string, string] {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : process.pid
+  const socketDir = join('/tmp', `dsh-pet-${uid}`)
+  mkdirSync(socketDir, { recursive: true, mode: 0o700 })
+  const directoryInfo = lstatSync(socketDir)
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || directoryInfo.uid !== uid) {
+    throw new Error('Refusing an unsafe research companion socket directory')
+  }
+  chmodSync(socketDir, 0o700)
+  const statusSocketPath = join(socketDir, `${instanceId}-s.sock`)
+  const commandSocketPath = join(socketDir, `${instanceId}-c.sock`)
+  assertSocketPath(statusSocketPath)
+  assertSocketPath(commandSocketPath)
+  return [statusSocketPath, commandSocketPath]
 }
 
 /** Refresh the origin after WebServer has finished listening. */
@@ -150,18 +155,24 @@ export class HarnessInstanceManifest {
   publish(): void {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     const info = lstatSync(this.directory)
-    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.()) throw new Error('Unsafe instance discovery directory')
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Unsafe instance discovery directory')
+    if (info.uid !== process.getuid?.()) throw new Error('Unsafe instance discovery directory')
     const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-    writeFileSync(temporary, `${JSON.stringify(this.descriptor)}\n`, { mode: 0o600 })
-    chmodSync(temporary, 0o600)
-    renameSync(temporary, this.path)
-    chmodSync(this.path, 0o600)
+    try {
+      writeFileSync(temporary, `${JSON.stringify(this.descriptor)}\n`, { flag: 'wx', mode: 0o600 })
+      chmodSync(temporary, 0o600)
+      renameSync(temporary, this.path)
+      chmodSync(this.path, 0o600)
+    } finally {
+      if (existsSync(temporary)) unlinkSync(temporary)
+    }
     this.published = true
   }
 
   remove(): void {
     if (!this.published || !existsSync(this.path)) return
     try {
+      if (lstatSync(this.path).isSymbolicLink()) return
       const current = JSON.parse(readFileSync(this.path, 'utf8')) as { instanceId?: unknown }
       if (current.instanceId !== this.descriptor.instanceId) return
       unlinkSync(this.path)

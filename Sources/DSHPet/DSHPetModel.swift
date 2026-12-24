@@ -271,6 +271,7 @@ final class DSHPetModel: ObservableObject {
     }
 
     func submitDraft() {
+        guard !commandClient.hasPendingSubmission else { return }
         commandClient.submitResearch()
     }
 
@@ -291,6 +292,11 @@ final class DSHPetModel: ObservableObject {
 
     func selectHarnessTarget(_ id: String) {
         _ = harnessConnections.select(id)
+    }
+
+    func recheckResearchConnection() {
+        refreshHarnessConnections()
+        commandClient.recheckResearchBridge()
     }
 
     func refreshHarnessConnections() {

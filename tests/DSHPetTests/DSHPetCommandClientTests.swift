@@ -32,7 +32,7 @@ final class DSHPetCommandClientTests: XCTestCase {
     }
 
     @MainActor
-    func testDiscardingPendingRequestUnblocksTargetSwitchAndClearsUnchangedDraft() {
+    func testEndingDeliveryCheckKeepsUnchangedDraftAcrossRestart() {
         let suite = "DSHPetCommandClientTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -41,7 +41,7 @@ final class DSHPetCommandClientTests: XCTestCase {
         defaults.set("草稿内容", forKey: "dsh-pet.command.pendingRequestSignature")
 
         let client = DSHPetCommandClient(defaults: defaults, socketPath: "/tmp/unused.sock")
-        client.draft = "草稿内容"
+        XCTAssertEqual(client.draft, "草稿内容")
         XCTAssertTrue(client.hasPendingSubmission)
         XCTAssertEqual(client.submissionStatus, .unconfirmed)
         XCTAssertTrue(client.targetSwitchBlocked)
@@ -49,8 +49,12 @@ final class DSHPetCommandClientTests: XCTestCase {
         client.discardPendingSubmission()
 
         XCTAssertFalse(client.hasPendingSubmission)
-        XCTAssertFalse(client.targetSwitchBlocked)
-        XCTAssertEqual(client.draft, "", "an unchanged submitted draft is discarded with the request")
+        XCTAssertTrue(client.targetSwitchBlocked)
+        XCTAssertEqual(client.draft, "草稿内容")
+        let restored = DSHPetCommandClient(defaults: defaults, socketPath: "/tmp/unused.sock")
+        XCTAssertEqual(restored.draft, "草稿内容")
+        restored.draft = ""
+        XCTAssertFalse(restored.targetSwitchBlocked)
         XCTAssertEqual(client.submissionStatus, .idle)
         XCTAssertNil(client.lastError)
         XCTAssertNil(defaults.string(forKey: "dsh-pet.command.pendingRequestID"))

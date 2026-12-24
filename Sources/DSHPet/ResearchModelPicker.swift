@@ -1,8 +1,38 @@
 import SwiftUI
 
+enum ResearchModelCatalogPresentation: Equatable {
+    case loading
+    case failed(String)
+    case empty
+    case available
+
+    init(catalog: ResearchModelCatalog?, loading: Bool, error: String?) {
+        if loading {
+            self = .loading
+        } else if let error {
+            self = .failed(error)
+        } else if let catalog {
+            self = catalog.groups.contains { $0.error == nil && !$0.models.isEmpty } ? .available : .empty
+        } else {
+            self = .loading
+        }
+    }
+
+    func title(selectedModel: String?, conversationModel: String?) -> String {
+        switch self {
+        case .loading: selectedModel ?? conversationModel ?? "正在读取模型目录…"
+        case .failed: "模型目录读取失败"
+        case .empty: "没有可用模型"
+        case .available: selectedModel ?? conversationModel ?? "选择模型"
+        }
+    }
+}
+
 struct ResearchModelPicker: View {
     @ObservedObject var command: DSHPetCommandClient
+    let onOpenConnection: () -> Void
     @State private var showingModels = false
+    @State private var openingConnection = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var detailInk: Color {
@@ -11,11 +41,35 @@ struct ResearchModelPicker: View {
 
     private var selected: ResearchModelSelection? { command.selectedResearchModel }
     private var selectedModel: ResearchModelCatalog.Model? { command.modelCatalog?.model(for: selected) }
+    private var catalogPresentation: ResearchModelCatalogPresentation {
+        .init(catalog: command.modelCatalog, loading: command.modelCatalogLoading, error: command.modelCatalogError)
+    }
+
+    private var catalogBlocker: (title: String, detail: String)? {
+        switch command.connection {
+        case .disconnected:
+            return ("未连接 DSH", "未连接 DSH。请使用「连接设置」。")
+        case .connecting:
+            return ("正在连接 DSH…", "正在连接 DSH，连接成功后会读取模型目录。")
+        case .connected:
+            if !command.capabilitiesAvailable {
+                if command.bridgeCheck == .failed {
+                    return ("科研桥检查失败", "无法读取科研桥功能。请在「连接设置」中重试。")
+                }
+                return ("正在检查科研桥…", "正在确认科研桥提供的功能。")
+            }
+            if !command.modelSelectionAvailable {
+                return ("模型目录不可用", "当前科研桥无法读取模型目录。")
+            }
+            return nil
+        }
+    }
 
     private var title: String {
+        if let catalogBlocker { return catalogBlocker.title }
         if command.modelSwitching { return "切换模型中…" }
-        if let selected { return selectedModel?.name ?? selected.model }
-        return command.conversationModel ?? (command.modelSelectionAvailable ? "选择模型" : "等待模型目录")
+        return catalogPresentation.title(selectedModel: selectedModel?.name ?? selected?.model,
+                                         conversationModel: command.conversationModel)
     }
 
     private var effort: String? {
@@ -41,7 +95,13 @@ struct ResearchModelPicker: View {
         .buttonStyle(ResearchToolbarButton(filled: true))
         .accessibilityIdentifier("research.modelPicker")
         .accessibilityLabel("模型 " + title + (effort.map { "，推理强度 " + $0 } ?? ""))
-        .popover(isPresented: $showingModels, arrowEdge: .bottom) { modelPanel }
+        .popover(isPresented: $showingModels, arrowEdge: .bottom) {
+            modelPanel.onDisappear {
+                guard openingConnection else { return }
+                openingConnection = false
+                onOpenConnection()
+            }
+        }
     }
 
     private var modelPanel: some View {
@@ -52,12 +112,26 @@ struct ResearchModelPicker: View {
                 Button("刷新") { command.refreshModelCatalog() }
                     .disabled(!command.modelSelectionAvailable || command.modelCatalogLoading)
             }
-            if !command.modelSelectionAvailable {
-                Text("当前科研桥无法读取模型目录。").foregroundStyle(detailInk)
-            } else if let issue = command.modelCatalogError {
-                Text(issue).foregroundStyle(detailInk)
-            } else if command.modelCatalog == nil || command.modelCatalogLoading {
-                ProgressView().controlSize(.small).accessibilityLabel("正在读取可用模型")
+            if let catalogBlocker {
+                Text(catalogBlocker.detail).foregroundStyle(detailInk)
+                if command.connection == .disconnected || command.bridgeCheck == .failed || command.capabilitiesAvailable {
+                    Button("连接设置") {
+                        openingConnection = true
+                        showingModels = false
+                    }
+                }
+            } else {
+                switch catalogPresentation {
+                case .loading:
+                    ProgressView().controlSize(.small).accessibilityLabel("正在读取可用模型")
+                case .failed(let issue):
+                    Text(issue).foregroundStyle(detailInk)
+                case .empty:
+                    Text("没有可用模型。请在 DSH 的模型设置中检查账号，再回来刷新。")
+                        .foregroundStyle(detailInk)
+                case .available:
+                    EmptyView()
+                }
             }
             if let selectionError = command.modelSwitchError {
                 Text(selectionError).foregroundStyle(.red)
@@ -104,14 +178,15 @@ struct ResearchModelPicker: View {
                                     HStack {
                                         Text(model.name).lineLimit(1)
                                         Spacer(minLength: 8)
-                                        if active { Image(systemName: "checkmark") }
+                                        if active { Image(systemName: "checkmark").accessibilityHidden(true) }
                                     }
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .padding(4)
                                 .accessibilityIdentifier("research.model.\(group.id).\(model.id)")
-                                .disabled(!command.canSelectResearchModel || command.modelCatalogLoading)
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                                .disabled(group.error != nil || !command.canSelectResearchModel || command.modelCatalogLoading)
                             }
                         }
                     }

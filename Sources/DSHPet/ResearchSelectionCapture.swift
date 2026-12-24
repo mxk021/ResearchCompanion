@@ -38,7 +38,7 @@ enum SelectionCaptureError: String, LocalizedError {
         case .sourceChanged: return "前台应用、窗口或选区已切换。请回到原窗口重新选取。"
         case .tooLarge: return "这段选区超过本机读取上限，请分段选取。"
         case .zoteroTooLarge: return "这段选区超过 Zotero 的读取上限，请分段选取。"
-        case .zoteroBridge: return "Zotero 当前阅读器未提供可核对的实时选区接口。请启用科研助手只读扩展 0.1.5 或更新版本。"
+        case .zoteroBridge: return "未从 Zotero 取得可核对的选区。请在「工具 → 插件」检查科研助手扩展是否启用，再回 PDF 阅读器重新选取。"
         case .zoteroUnverified: return "无法核对本次 Zotero 选区的原文范围。请在阅读器正文中重新选取，或主动复制后粘贴。"
         }
     }

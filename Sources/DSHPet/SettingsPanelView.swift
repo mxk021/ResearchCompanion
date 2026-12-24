@@ -812,6 +812,7 @@ private struct HarnessConnectionSettingsPage: View {
     @ObservedObject var connections: HarnessConnectionManager
     @ObservedObject var commandClient: DSHPetCommandClient
     let wide: Bool
+    @State private var setupPresented = false
 
     private var targetBinding: Binding<String> { Binding(get: { connections.selectionID }, set: { model.selectHarnessTarget($0) }) }
 
@@ -884,17 +885,17 @@ private struct HarnessConnectionSettingsPage: View {
                     VStack(alignment: .leading, spacing: 0) {
                         CapabilityStatusRow(icon: "list.bullet.rectangle", title: "任务状态", detail: "接收任务进度", available: model.connected)
                         SettingsRule()
-                        CapabilityStatusRow(icon: "paperplane", title: "发送消息", detail: "发送到选定会话", available: commandClient.capabilitiesAvailable)
+                        CapabilityStatusRow(icon: "paperplane", title: "发送消息", detail: "发送到选定会话", available: commandClient.capabilitiesAvailable && commandClient.researchAvailable && commandClient.hasWorkspace)
                     }
                 }
                 SettingsCard(title: "安装与连接") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ConnectionHelpStep(number: "1", text: "打开 DSH 桌面版的「插件」页。")
-                        ConnectionHelpStep(number: "2", text: "安装并启用 dsh-research-companion。")
-                        ConnectionHelpStep(number: "3", text: "如需重启，请等待正在运行的任务结束。")
-                        ConnectionHelpStep(number: "4", text: "回到此处，选择连接目标并重新检测。")
-                        Text("如果消息通道不可用，请确认 DSH 正在运行。")
-                            .font(.caption).foregroundStyle(.secondary).padding(.top, 3)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("检查 DSH 版本、安装科研桥，或查看插件未连接时的处理方法。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("科研桥设置") { setupPresented = true }
+                            .popover(isPresented: $setupPresented) {
+                                ResearchSetupView(recheckBridge: model.recheckResearchConnection)
+                            }
                     }
                 }
             }
@@ -913,7 +914,14 @@ private struct HarnessConnectionSettingsPage: View {
         connections.effectiveInstance?.displayName ?? "等待发现 DSH 实例"
     }
     private var commandConnectionLabel: String {
-        switch commandClient.connection { case .connected: return "已连接"; case .connecting: return "连接中"; case .disconnected: return "未连接" }
+        switch commandClient.connection {
+        case .connected:
+            if commandClient.bridgeCheck == .failed { return "连接验证失败" }
+            if !commandClient.capabilitiesAvailable { return "正在验证" }
+            return commandClient.researchAvailable && commandClient.hasWorkspace ? "已连接" : "科研工作区未就绪"
+        case .connecting: return "连接中"
+        case .disconnected: return "未连接"
+        }
     }
     private var openButtonTitle: String {
         switch connections.effectiveInstance?.kind.rawValue { case "desktop": return "打开 DSH 桌面版"; case "web": return "打开 DSH 网页版"; default: return "打开 DSH" }
@@ -964,24 +972,6 @@ private struct CapabilityStatusRow: View {
                 .fixedSize()
         }
         .padding(.vertical, 9)
-    }
-}
-
-private struct ConnectionHelpStep: View {
-    let number: String
-    let text: String
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Text(number + ".")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.tint)
-            Text(text)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 

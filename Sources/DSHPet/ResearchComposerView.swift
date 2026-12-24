@@ -57,6 +57,7 @@ struct ResearchComposerView: View {
     @State private var scrollRequest = 0
     @State private var historyPresented = false
     @State private var setupPresented = false
+    @State private var discardPresented = false
     @Environment(\.colorScheme) private var scheme
 
     private var palette: ResearchPalette { ResearchPalette(scheme) }
@@ -185,7 +186,7 @@ struct ResearchComposerView: View {
                     .fixedSize().accessibilityAddTraits(.isHeader)
             }
             Spacer(minLength: 8)
-            ResearchModelPicker(command: command)
+            ResearchModelPicker(command: command) { setupPresented = true }
             Rectangle().fill(palette.rule).frame(width: 1, height: 18).padding(.horizontal, 2)
             Button { historyPresented.toggle() } label: {
                 Image(systemName: "clock.arrow.circlepath")
@@ -198,8 +199,12 @@ struct ResearchComposerView: View {
                     if command.selectResearchSession(row) { historyPresented = false }
                 }
             }
-            Button { command.refreshResearch() } label: { Image(systemName: "arrow.clockwise") }
-                .help("刷新对话").accessibilityLabel("刷新对话")
+            Button {
+                if needsConnectionRefresh { model.recheckResearchConnection() }
+                else { command.refreshResearch() }
+            } label: { Image(systemName: "arrow.clockwise") }
+                .help(needsConnectionRefresh ? "重新检查连接" : "刷新对话")
+                .accessibilityLabel(needsConnectionRefresh ? "重新检查连接" : "刷新对话")
             Button { model.startNewSession() } label: { Image(systemName: "square.and.pencil") }
                 .disabled(command.hasPendingSubmission || command.conversationRunning || command.modelSwitching)
                 .help("新建对话，保留原对话").accessibilityLabel("新建科研对话")
@@ -225,16 +230,31 @@ struct ResearchComposerView: View {
         }
         if command.hasSelectionFailure { return "可以重新选取文字，或直接输入问题。" }
         if command.hasAssociatedFile { return "请查看上方的文件状态。" }
+        if !command.researchAvailable { return "打开「连接设置」开始。可以先输入问题，连接后再发送。" }
         return "选取文字、选择文件，或直接输入问题。"
     }
 
     private var composer: some View {
         VStack(spacing: 3) {
+            if !command.draftImages.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(command.draftImages) { image in
+                            ResearchDraftImagePreview(image: image, palette: palette, canRemove: command.canEditDraftImages) {
+                                command.removeDraftImage(image.id)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .scrollIndicators(.hidden)
+                .padding(.top, 5)
+            }
             DSHPetTextView(text: $command.draft, command: command, selectedSkillPrefix: $command.selectedSkillPrefix,
                 measuredHeight: Binding(get: { model.composerInputHeight }, set: { model.setComposerInputHeight($0) }),
                 placeholder: "输入问题",
-                onSubmit: { command.submitResearch() }, onEscape: { model.collapseComposer(reason: .textEscape) },
-                focusRequest: model.composerFocusRequest)
+                onSubmit: { model.submitDraft() }, onEscape: { model.collapseComposer(reason: .textEscape) },
+                focusRequest: model.composerFocusRequest, acceptsImageAttachments: true)
                 .frame(height: max(54, model.composerInputHeight))
                 .padding(.horizontal, 4)
             HStack(alignment: .center) {
@@ -248,11 +268,24 @@ struct ResearchComposerView: View {
                 }
                 Spacer(minLength: 5)
                 if command.hasPendingSubmission && command.submissionStatus != .submitting && !command.pdfRequestRunning {
-                    Button("丢弃未确认") { command.discardPendingSubmission() }
+                    Button("结束核对…") { discardPresented = true }
                         .controlSize(.small)
-                        .help("先核对历史。此操作只清除待核对状态，已被接收的请求仍可继续。")
+                        .help("先用工具栏中的刷新按钮核对对话和历史。")
+                        .confirmationDialog("结束这次请求的核对？", isPresented: $discardPresented, titleVisibility: .visible) {
+                            Button("保留草稿并结束核对") { command.discardPendingSubmission() }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("草稿和材料会保留。已送达的请求仍会处理，重发前请先刷新对话，避免重复。")
+                        }
                 }
-                Button { command.submitResearch() } label: {
+                Button { chooseImages() } label: {
+                    Image(systemName: "photo")
+                }
+                .buttonStyle(ResearchToolbarButton(filled: true))
+                .disabled(!command.canImportDraftImages)
+                .accessibilityLabel("附加图片")
+                .accessibilityHint("选择图片，也可将图片拖入输入区或粘贴。")
+                Button { model.submitDraft() } label: {
                     Label("发送", systemImage: "arrow.up")
                         .font(.system(size: 12, weight: .semibold))
                 }
@@ -272,22 +305,49 @@ struct ResearchComposerView: View {
         }
     }
 
+    private func chooseImages() {
+        guard command.canImportDraftImages, command.beginResearchFileChoice() else { return }
+        let panel = NSOpenPanel()
+        panel.message = "选择要带入本轮问题的图片。"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = ResearchDraftImageInput.contentTypes
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            command.finishDraftImageChoice(response == .OK ? panel.urls : [])
+        }
+        if let parent = NSApp.keyWindow { panel.beginSheetModal(for: parent, completionHandler: finish) }
+        else { panel.begin(completionHandler: finish) }
+    }
+
     private var statusText: String? {
+        if command.importingDraftImages { return "正在准备图片预览…" }
         if command.submissionStatus == .submitting { return "正在准备或提交请求…" }
         if command.hasPendingSubmission, command.submissionStatus == .unconfirmed || !command.pdfRequestRunning {
-            return "提交结果未确认。请先刷新对话，核对后再继续。"
+            return "是否送达尚未确认。请刷新对话核对，避免重复发送。"
         }
-        if command.connection != .connected { return "未连接 DSH。请使用「连接设置」。" }
+        switch command.connection {
+        case .disconnected: return "未连接 DSH。请使用「连接设置」。"
+        case .connecting: return "正在连接 DSH…"
+        case .connected: break
+        }
+        if bridgeCheckFailed { return command.lastError ?? "连接验证失败，请点刷新。" }
+        if !command.capabilitiesAvailable { return "正在检查科研桥…" }
         if !command.researchAvailable { return "当前连接不支持文档问答。" }
         if command.sessionSnapshot?.waitingForUser == true { return command.busyMessage }
         if command.conversationRunning {
             return command.conversationStream?.text.isEmpty == false ? "正在输出回答…" : "已提交 · 等待模型回复…"
         }
         if command.pdfRequestRunning { return command.pdfRequestStatus ?? "正在准备原文…" }
-        if command.submissionStatus == .submitted { return "已提交" }
         return command.continuationWarning ?? command.lastError ?? command.pdfRequestStatus
+            ?? command.draftImageSendIssue ?? command.conversationError.map { "会话错误：\($0)" }
             ?? command.submissionStatus.label ?? command.busyMessage
-            ?? command.conversationError.map { "会话错误：\($0)" }
+    }
+
+    private var bridgeCheckFailed: Bool { command.connection == .connected && command.bridgeCheck == .failed }
+
+    private var needsConnectionRefresh: Bool {
+        command.connection != .connected || bridgeCheckFailed || !command.hasWorkspace
     }
 
     private var footer: some View {
@@ -296,15 +356,62 @@ struct ResearchComposerView: View {
                 Label(workspace, systemImage: "folder").lineLimit(1)
             }
             Spacer()
-            if command.connection == .connected {
+            if !needsConnectionRefresh && command.researchAvailable && command.modelSelectionAvailable {
                 Button("打开 DSH") { model.openHarness() }.buttonStyle(.link)
             } else {
                 Button("连接设置") { setupPresented = true }.buttonStyle(.link)
-                    .popover(isPresented: $setupPresented) { ResearchSetupView() }
             }
         }
+        .popover(isPresented: $setupPresented) { ResearchSetupView(recheckBridge: model.recheckResearchConnection) }
         .font(.system(size: 11)).foregroundStyle(palette.secondary)
         .padding(.trailing, 8) // Space for the native resize grip outside links.
+    }
+}
+
+private struct ResearchDraftImagePreview: View {
+    let image: DSHPetDraftImage
+    let palette: ResearchPalette
+    let canRemove: Bool
+    let remove: () -> Void
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ZStack(alignment: .topTrailing) {
+                RoundedRectangle(cornerRadius: 8).fill(palette.rail)
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityLabel("图片预览：\(image.name)")
+                } else {
+                    Image(systemName: "photo")
+                        .foregroundStyle(palette.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityHidden(true)
+                }
+                Button(action: remove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(4)
+                        .foregroundStyle(Color.primary, palette.raised)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canRemove)
+                .accessibilityLabel("移除图片：\(image.name)")
+            }
+            .frame(width: 90, height: 59)
+            .clipShape(.rect(cornerRadius: 8))
+            Text(image.name)
+                .font(.system(size: 10)).foregroundStyle(palette.secondary)
+                .lineLimit(1).truncationMode(.middle).frame(width: 90, alignment: .leading)
+        }
+        .task(id: image.id) {
+            let url = image.fileURL
+            let preview = await Task.detached(priority: .userInitiated) { ResearchDraftImageInput.preview(at: url) }.value
+            guard !Task.isCancelled, let preview else { return }
+            thumbnail = NSImage(cgImage: preview, size: .zero)
+        }
     }
 }
 

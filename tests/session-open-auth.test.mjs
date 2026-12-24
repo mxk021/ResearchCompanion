@@ -31,6 +31,7 @@ test('session-open queue applies the Harness request-authorization fence', async
   const ack = routes.get('/api/dsh-pet/session-open/ack')
   assert.ok(pending)
   assert.ok(ack)
+  assert.ok([...routes.values()].every(route => route.auth === 'required'))
 
   function response() {
     const result = { headers: {} }
@@ -42,7 +43,7 @@ test('session-open queue applies the Harness request-authorization fence', async
     }
   }
 
-  async function request(route, method = 'GET') {
+  async function request(route, method = 'GET', peer) {
     const res = response()
     const req = {
       method,
@@ -51,7 +52,7 @@ test('session-open queue applies the Harness request-authorization fence', async
         yield JSON.stringify({ requestId: 'missing-request' })
       },
     }
-    await route.handler(req, res)
+    await route.handler(req, res, peer)
     return res.result
   }
 
@@ -74,6 +75,19 @@ test('session-open queue applies the Harness request-authorization fence', async
 
   connection = { requestRejection: () => 403 }
   assert.equal((await request(ack, 'POST')).status, 403)
+  assert.equal((await request(ack, 'POST', new AbortController())).status, 403)
+
+  connection = undefined
+  const authenticatedPeer = new AbortController()
+  assert.deepEqual(await request(pending, 'GET', authenticatedPeer), {
+    status: 200,
+    headers: {},
+    body: { request: null },
+  })
+  assert.equal((await request(ack, 'POST', authenticatedPeer)).status, 404)
+  assert.equal((await request(pending, 'GET', { signal: { aborted: false } })).status, 503)
+  authenticatedPeer.abort()
+  assert.equal((await request(ack, 'POST', authenticatedPeer)).status, 401)
 
   connection = { requestRejection: () => undefined }
   assert.deepEqual(await request(pending), {

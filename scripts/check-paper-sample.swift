@@ -15,7 +15,9 @@ struct ResearchPaperSampleCheck {
 
     private struct Result: Codable {
         let pages: Int
-        let readablePages: Int
+        let readablePages: Int  // Contains blocks, not necessarily verified.
+        let pageStates: [String]
+        let requestedOCR: Bool
         let fileVerified: Bool
         let indexMilliseconds: Double
         let cachedIndexMilliseconds: Double
@@ -26,6 +28,7 @@ struct ResearchPaperSampleCheck {
         var reviewMaterial: Material?
         var sourceMappingVerified: Bool?
         var appObjectMaterialSHA256: String?
+        var discussionMaterialSHA256: String?
         var relationshipMilliseconds: Double?
         var appPreparationMilliseconds: Double?
         var stages: [String: Double]?
@@ -43,10 +46,12 @@ struct ResearchPaperSampleCheck {
     }
 
     static func main() throws {
-        let args = CommandLine.arguments.dropFirst()
+        var args = CommandLine.arguments.dropFirst()
+        let recognizeScans = args.first == "--ocr"
+        if recognizeScans { args = args.dropFirst() }
         let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
         guard args.count == 3 else {
-            throw ResearchMaterialError.message("Usage: check-paper-sample <PDF> <question> <temporary output directory>")
+            throw ResearchMaterialError.message("Usage: check-paper-sample [--ocr] <PDF> <question> <temporary output directory>")
         }
         let study = URL(fileURLWithPath: args[args.startIndex])
         let question = args[args.startIndex + 1]
@@ -59,17 +64,18 @@ struct ResearchPaperSampleCheck {
                                                 attributes: [.posixPermissions: 0o700])
         let started = ContinuousClock.now
         var relationshipTime = Duration.zero
-        let index = try ResearchPDFIndex.read(study, title: study.lastPathComponent,
+        let index = try ResearchPDFIndex.read(study, title: study.lastPathComponent, recognizeScans: recognizeScans,
             measureRelationships: { relationshipTime += $0 }) { _ in }
         let indexedIn = milliseconds(since: started)
         let readAgain = ContinuousClock.now
-        let cachedIndex = try ResearchPDFIndex.read(study, title: study.lastPathComponent) { _ in }
+        let cachedIndex = try ResearchPDFIndex.read(study, title: study.lastPathComponent, recognizeScans: recognizeScans) { _ in }
         let rereadIn = milliseconds(since: readAgain)
         guard cachedIndex === index else { throw ResearchMaterialError.message("The unchanged PDF index was rebuilt.") }
         let verifying = ContinuousClock.now
         let fileVerified = index.reference.resolve()?.resolvingSymlinksInPath().path ==
             study.resolvingSymlinksInPath().path
         var sample = Result(pages: index.pages.count, readablePages: index.pages.filter { !$0.blocks.isEmpty }.count,
+                            pageStates: index.pages.map { String(describing: $0.state) }, requestedOCR: recognizeScans,
                             fileVerified: fileVerified, indexMilliseconds: indexedIn, cachedIndexMilliseconds: rereadIn,
                             fileVerificationMilliseconds: milliseconds(since: verifying))
         // Match the application: figure citations inside a bounded quotation
@@ -131,6 +137,20 @@ struct ResearchPaperSampleCheck {
             // Compare the final local request material with the raw benchmark
             // artifact without changing the historical scoring or timing.
             if !objects.isEmpty {
+                // Keep the strict historical probe below. Separately exercise the
+                // interactive discussion route with the very same document and question.
+                if !request.requiresExactEvidence {
+                    guard let discussion = try DSHPetCommandClient.discussionPDFMaterial(index, request: request,
+                        question: question, targets: objects, selection: nil, rangeHint: nil, priorQuestion: nil,
+                        overview: false, allowImages: true, userImages: [], imageLimits: nil, timing: ResearchTurnTiming()),
+                        discussion.text.hasPrefix(first.body),
+                        discussion.documentImages.map(digest) == first.images,
+                        discussion.pdfPositions == first.primary,
+                        (discussion.backgroundPositions ?? []).starts(with: first.context),
+                        (initialChecks ?? []).allSatisfy({ discussion.evidenceChecks?.contains($0) == true })
+                    else { throw ResearchMaterialError.message("普通问答未携带原始证据或缺口。") }
+                    sample.discussionMaterialSHA256 = digest(Data(discussion.text.utf8))
+                }
                 let start = ContinuousClock.now
                 let packet = try DSHPetCommandClient.readPDFObjects(index, ids: objects, question: question,
                     allowImages: true, selection: nil, parsed: request)

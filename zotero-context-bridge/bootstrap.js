@@ -1,12 +1,20 @@
 /* Zotero 10 privileged bootstrap; no outbound network, database writes, or model access. */
 if (typeof Zotero === "undefined") { var Zotero; }
 const MAX_FULLTEXT_BYTES = 512000;
-const BRIDGE_VERSION = "0.1.6";
+const BRIDGE_VERSION = "0.1.9";
 let bridgeCore;
 let installedEndpoint;
 let pairingToken;
 let verifyRequest;
 let running = false;
+
+function serverPort() {
+  try {
+    const port = Number(Zotero.Server.port);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
+  } catch (_) { /* The server may still be starting. */ }
+  return 23119;
+}
 
 // IOUtils.stat has no no-follow option. nsIFile.isSymlink performs the actual link check.
 function checkedExistingPath(path, expectedType) {
@@ -32,19 +40,23 @@ async function pairing() {
   if (!checkedExistingPath(dir, "directory")) throw new Error("Private pairing directory is unavailable");
   await IOUtils.setPermissions(dir, 0o700);
   const path = PathUtils.join(dir, "pairing.json");
+  const endpoint = "http://127.0.0.1:" + serverPort() + bridgeCore.ENDPOINT_PATH;
   if (checkedExistingPath(path, "regular")) {
     const info = await IOUtils.stat(path);
     if (info.size > 4096) throw new Error("Invalid pairing token file size");
     await IOUtils.setPermissions(path, 0o600);
     const existing = JSON.parse(await IOUtils.readUTF8(path));
     if (!bridgeCore.TOKEN_PATTERN.test(existing.token || "")) throw new Error("Invalid pairing token file");
+    if (existing.endpoint !== endpoint) {
+      const tmpPath = PathUtils.join(dir, ".pairing-" + crypto.randomUUID() + ".tmp");
+      await IOUtils.writeUTF8(path, JSON.stringify({ ...existing, endpoint }, null, 2), { tmpPath, mode: "overwrite" });
+      await IOUtils.setPermissions(path, 0o600);
+    }
     return existing.token;
   }
   const randomBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = Array.from(randomBytes, b => b.toString(16).padStart(2, "0")).join("");
-  let port = 23119;
-  try { port = Zotero.Server.port; } catch (_) { /* Server may still be starting. */ }
-  const record = { version: 1, token, endpoint: "http://127.0.0.1:" + port + bridgeCore.ENDPOINT_PATH };
+  const record = { version: 1, token, endpoint };
   // The directory is private before creating the file, so the secret is never world-readable.
   await IOUtils.writeUTF8(path, JSON.stringify(record, null, 2), { mode: "create" });
   await IOUtils.setPermissions(path, 0o600);
@@ -65,16 +77,47 @@ async function fulltextFor(attachment) {
   };
 }
 
+// This opt-in lookup is scoped to the authenticated live reader. Resolve only
+// modern file-locator formats. Zotero's getFilePath* can migrate legacy aliases.
+function localPDF(attachment) {
+  if (!attachment.isPDFAttachment?.() || !attachment.isFileAttachment?.()) return undefined;
+  const raw = attachment.attachmentPath;
+  if (typeof raw !== "string" || !raw || /[\u0000-\u001f\u007f]/.test(raw)) return undefined;
+  let path;
+  if (attachment.isStoredFileAttachment?.()) {
+    if (!/^storage:(?!\.)[^\\/]+[.]pdf$/i.test(raw)) return undefined;
+    const directory = Zotero.Attachments.getStorageDirectory(attachment);
+    path = PathUtils.join(directory.path, raw.slice("storage:".length));
+  } else if (attachment.attachmentLinkMode === Zotero.Attachments?.LINK_MODE_LINKED_FILE) {
+    path = raw.startsWith(Zotero.Attachments.BASE_PATH_PLACEHOLDER)
+      ? Zotero.Attachments.resolveRelativePath(raw)
+      : raw;
+  }
+  if (typeof path !== "string" || !/[.]pdf$/i.test(path) ||
+      path.length > 4096 || /[\u0000-\u001f\u007f]/.test(path)) return undefined;
+  if (!path.startsWith("/")) {
+    return undefined;
+  }
+  const file = checkedExistingPath(path, "regular");
+  if (!file) return undefined;
+  const bytes = file.fileSize;
+  const modifiedMs = file.lastModifiedTime;
+  if (!Number.isSafeInteger(bytes) || bytes <= 0 || !Number.isSafeInteger(modifiedMs)) return undefined;
+  return { path, bytes, modifiedMs };
+}
+
 async function contextRequest(request) {
-  let port = 23119;
-  try { port = Zotero.Server.port; } catch (_) { /* Fail against the default host. */ }
-  if (!verifyRequest || !(await verifyRequest(request.headers, port))) {
+  if (!verifyRequest || !(await verifyRequest(request.headers, serverPort()))) {
     return bridgeCore.jsonResponse(403, { ok: false, error: "FORBIDDEN" });
   }
   let query;
   try { query = bridgeCore.parseQuery(request.searchParams); }
   catch (_) { return bridgeCore.jsonResponse(400, { ok: false, error: "INVALID_QUERY" }); }
-  if (query.live) return bridgeCore.liveSelection(Zotero, Services.focus.activeWindow, query.requestId);
+  if (query.live) {
+    const wantsPDF = Object.entries(request.headers || {}).some(([key, value]) =>
+      key.toLowerCase() === "x-research-companion-local-pdf" && value === "1");
+    return bridgeCore.liveSelection(Zotero, Services.focus.activeWindow, query.requestId, wantsPDF ? localPDF : undefined);
+  }
   const current = await bridgeCore.currentPaper(Zotero);
   if (!current) return bridgeCore.jsonResponse(404, { ok: false, error: "NO_ACTIVE_PAPER" });
   let fulltext = null;
