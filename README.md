@@ -4,13 +4,13 @@ Research Companion 是一款开源文献阅读助手，支持 macOS。关联 PDF
 
 ## 安装
 
-v0.5.0 随附科研桥 0.2.11 和可选的 Zotero 10 只读扩展 0.1.9。下载后请核对 SHA-256。
+v0.5.0 随附科研桥 0.2.12 和可选的 Zotero 10 只读扩展 0.1.9。下载后请核对 SHA-256。
 
 | 平台 | 公开安装包 | 系统与签名 |
 | --- | --- | --- |
 | Apple Silicon Mac | `ResearchCompanion-0.5.0-arm64.dmg` | 最低部署目标为 macOS 14.0。公开构型采用 ad hoc 签名，未经 Apple 公证。首次打开及更新后可能需要单独确认权限。 |
 
-另行安装 DSH Desktop 并配置模型账号。macOS 连接支持 0.2.2-rc.5、0.3.0-rc.2 和 0.3.0-rc.3。宿主连通后仍需单独配置并验证模型。[安装说明](docs/SETUP.md) · [下载 v0.5.0](https://github.com/mxk021/ResearchCompanion/releases/tag/v0.5.0)
+另行安装 DSH Desktop 并配置模型账号。macOS 连接支持 0.2.2-rc.5、0.3.0-rc.2、0.3.0-rc.3 和 0.3.0-rc.5。宿主连通后仍需单独配置并验证模型。[安装说明](docs/SETUP.md) · [下载 v0.5.0](https://github.com/mxk021/ResearchCompanion/releases/tag/v0.5.0)
 
 ## 阅读、核对和保存
 

@@ -47,7 +47,7 @@ App 图标使用 `Resources/AppIcon.png` 的 1024 像素母版。打包脚本生
 
 发送前的材料提示与实际发送共用范围判断。文件属性变化时先核对内容摘要，已读索引继续用于相同内容。对象来源可在原页阅读器中切换。Markdown 引用来自经过校验的出处快照，旧会话仍可回跳原页。缺少核验原文的旧回答导出时保留出处信息。裁图可在 App 内查看，Markdown 导出会说明是否内嵌。
 
-已装 DSH Desktop 0.2.2-rc.5、0.3.0-rc.2 或 0.3.0-rc.3 的维护者可用包内组件运行端到端复验。将 `app` 设为实际包路径。检查使用临时 HOME、profile 和工作区，通过原版 DSH 进行离线安装、连接、模型目录、会话历史及重启复验。模型目录在未授权时使用测试环境本来就有的状态。
+已装 DSH Desktop 0.2.2-rc.5、0.3.0-rc.2、0.3.0-rc.3 或 0.3.0-rc.5 的维护者可用包内组件运行端到端复验。将 `app` 设为实际包路径。检查使用临时 HOME、profile 和工作区，通过原版 DSH 进行离线安装、连接、模型目录、会话历史及重启复验。模型目录在未授权时使用测试环境本来就有的状态。
 
 ```sh
 app='/Volumes/Research Companion/Research Companion.app'
@@ -57,7 +57,7 @@ ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
   "$app/Contents/Resources/dsh-research-companion-${bridge_version}.tgz" "$app/Contents/MacOS/ResearchCompanion"
 ```
 
-如需验证公开版升级，先按发行方提供的 SHA-256 校验 v0.2.11 安装盘，将环境变量 `RC_TEST_UPGRADE_FROM` 指向旧包内的 `dsh-research-companion-0.2.4.tgz`，再执行同一条检查命令。程序在临时 HOME 中先安装旧桥、创建合成会话，正常停服，用正式 CLI 更新到新桥，并验证重启后会话与文档取证能力可用。
+如需验证公开版升级，先按发行方提供的 SHA-256 校验 v0.2.12 安装盘，将环境变量 `RC_TEST_UPGRADE_FROM` 指向旧包内的 `dsh-research-companion-0.2.4.tgz`，再执行同一条检查命令。程序在临时 HOME 中先安装旧桥、创建合成会话，正常停服，用正式 CLI 更新到新桥，并验证重启后会话与文档取证能力可用。
 
 还可使用开发工具把 `scripts/check-public-setup.swift` 与 `Sources/DSHPet/ResearchDigest.swift`、`Sources/DSHPet/ResearchSetup.swift` 一起编译，并设置 `RC_TEST_SETUP_CHECK` 指向生成的检查程序。此时同一次检查还会校验公开包内置归档和连接设置实际识别的安装或升级状态。可设置 `RC_TEST_DESKTOP_APP` 为本次使用的 DSH Desktop 包路径，用正式连接规则复核版本及签名。可设置 `RC_TEST_ROLLBACK_TO` 为已审核、同样受该宿主支持的旧科研桥归档，验证回退及再安装，检查合成会话是否保留。不要强制加载不兼容的归档。
 

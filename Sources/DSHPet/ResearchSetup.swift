@@ -6,7 +6,7 @@ import SwiftUI
 /// An explicit install or verified Community Beta upgrade. DSH owns profile locking, validation and bundle reconciliation.
 struct ResearchSetup {
     static let identifier = "com.deepseek.dsh"
-    static let supportedVersions = ["0.2.2-rc.5", "0.3.0-rc.2", "0.3.0-rc.3"]
+    static let supportedVersions = ["0.2.2-rc.5", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.5"]
     static let bridgeName = "dsh-research-companion"
     static let download = URL(string: "https://www.deepseek.com/harness/")!
     private static let communityBridges: [String: (archive: String, installed: String)] = [
@@ -18,6 +18,8 @@ struct ResearchSetup {
                   "7f955a5e50130c3db75b3b28561580d0e31a41666f1007fc949bd1e437eed887"),
         "0.2.10": ("374640ac4351bf4da224fa43b0fe6ce883325dcf6a056232b2b601384b6b2af0",
                    "7e7de330ce1a401d2b7b683cc0e2a7d5466c1de6bbc7350a77f758e116d84ebe"),
+        "0.2.11": ("48078b20cb69641e8b39ddb0f9a8729833bf1acc00eff0952f16656098a3ade4",
+                   "c42c2877e7e88627031b463b2bb894dc547fe43deb63e58bac8fe6c96f5a5fd6"),
     ]
     let desktop: URL?
     let home: URL
