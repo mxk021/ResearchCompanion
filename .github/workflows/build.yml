@@ -8,9 +8,16 @@ permissions:
 jobs:
   macos:
     if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
-    runs-on: macos-26
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 35
     steps:
+      - name: Verify native arm64 runner and Xcode toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --find xctest
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
