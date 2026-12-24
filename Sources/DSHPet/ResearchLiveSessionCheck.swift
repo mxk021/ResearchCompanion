@@ -71,6 +71,16 @@ enum ResearchLiveSessionCheck {
             !client.conversationRunning && client.sessionSnapshot?.taskRunning != true
                 && client.submissionStatus != .submitting && !client.hasPendingSubmission
         }) else { throw Failure.stage(stage + "-busy") }
+        // The command-line client has no SwiftUI window to start the model
+        // catalog read. Session restoration also needs its own selection.
+        guard client.modelSelectionAvailable else { throw Failure.stage(stage + "-unsupported") }
+        if client.modelCatalog == nil { client.refreshModelCatalog() }
+        guard await waitFor(client, seconds: 20, condition: {
+            client.selectedResearchModel != nil && !client.modelSwitching
+        }) else { throw Failure.stage(stage + "-model") }
+        guard client.selectedResearchModel?.isSubscription == true else {
+            throw Failure.stage(stage + "-subscription-required")
+        }
         client.draft = "请只回复以下标记，不做其他操作：\(marker)"
         client.submitResearch(.ask)
         guard await waitFor(client, seconds: 90, condition: {
